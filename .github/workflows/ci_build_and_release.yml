@@ -157,9 +157,8 @@ jobs:
           ) -join "`n"
           $notes | Out-File -FilePath release_notes.md -Encoding utf8
 
-          $exists = $true
-          try { gh release view $env:TAG | Out-Null } catch { $exists = $false }
-          if ($exists) {
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
             gh release upload $env:TAG $zipName SHA256SUMS.txt lbbdsa_win64_evidence.zip --clobber
             gh release edit $env:TAG --title "System Memory Manager $($env:TAG) (Win64 Native Ring-0)" --notes-file release_notes.md
           } else {
