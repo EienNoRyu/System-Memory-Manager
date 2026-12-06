@@ -155,6 +155,10 @@ jobs:
             '$r = Invoke-RestMethod "https://api.github.com/repos/EienNoRyu/System-Memory-Manager/releases/latest"; $a = $r.assets | Where-Object { $_.name -like "SystemMemoryManager_*_Win64.zip" } | Select-Object -First 1; $z = Join-Path $env:TEMP $a.name; Invoke-WebRequest -Uri $a.browser_download_url -OutFile $z; Expand-Archive -Path $z -DestinationPath "$PWD\SystemMemoryManager_Latest" -Force; Remove-Item $z -Force; Write-Host "Ready ($($r.tag_name)): $PWD\SystemMemoryManager_Latest\SystemMemoryManager.exe" -ForegroundColor Green',
             '```'
           ) -join "`n"
+          $issueLines = gh issue list --state all --limit 25 --json number,title,state --jq '.[] | "- #\(.number) [\(.state)] \(.title)"' 2>$null
+          if ($issueLines) {
+            $notes = $notes + "`n`n### Tracked GitHub Issues`n" + ($issueLines -join "`n")
+          }
           $notes | Out-File -FilePath release_notes.md -Encoding utf8
 
           gh release view $env:TAG *> $null
