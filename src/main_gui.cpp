@@ -627,7 +627,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v8.9 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v8.9.1 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -726,7 +726,7 @@ void StartAsyncClean(uint32_t mask, const std::wstring& source, bool is_manual) 
         AcquireSRWLockExclusive(&g.report_lock);
         g.last_report = std::move(rep); g.has_report = true;
         ReleaseSRWLockExclusive(&g.report_lock);
-        // v8.9 FIX: Release g.cleaning immediately when foreground completes (~1-2s) so Quick Clean / Clean Memory
+        // v8.9.1 FIX: Release g.cleaning immediately when foreground completes (~1-2s) so Quick Clean / Clean Memory
         // are NEVER locked out while BG_DRAIN finishes Modified/Combine asynchronously in the background!
         g.cleaning.store(false);
         PostMessageW(g.hwnd, WM_CLEAN_COMPLETE, willBg ? 1 : 0, 0);
@@ -2003,9 +2003,11 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
 }
 
 void DrawAuthoritySliderCard(HDC hdc, RECT client) {
-    int panelW = 364, panelH = 42;
+    int panelH = 42;
     int rightEdge = client.right - 344;
-    int leftEdge  = std::max(454, rightEdge - panelW);
+    int minLeft   = (client.right < 1180) ? 392 : 454;
+    int panelW    = std::min(364, std::max(220, rightEdge - minLeft));
+    int leftEdge  = std::max(minLeft, rightEdge - panelW);
     g.rcAuthCard = RECT{ leftEdge, 6, leftEdge + panelW, 6 + panelH };
 
     int stage = g.auth.permission_stage; // 0=Standard User, 1=Administrator, 2=TI
@@ -2168,9 +2170,11 @@ LRESULT CALLBACK IpPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 }
 
 void DrawMonitoredSliderCard(HDC hdc, RECT rCard) {
-    int panelW = 342, panelH = 52;
-    int leftEdge = std::max(static_cast<int>(rCard.left + 856), static_cast<int>(rCard.right - panelW - 14));
-    if (leftEdge + panelW > rCard.right - 10) panelW = std::max(240, static_cast<int>(rCard.right - 10 - leftEdge));
+    int cardW = rCard.right - rCard.left;
+    int minLeft = (cardW < 1192) ? (rCard.left + 686) : (rCard.left + 856);
+    int panelW = std::min(342, std::max(240, static_cast<int>(rCard.right - 10 - minLeft)));
+    int panelH = 52;
+    int leftEdge = std::max(minLeft, static_cast<int>(rCard.right - panelW - 10));
     int topEdge = rCard.top + 30;
     g.rcMonSliderCard = RECT{ leftEdge, topEdge, leftEdge + panelW, topEdge + panelH };
 
@@ -2843,9 +2847,9 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v8.9", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v8.9.1", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
-    g.rcAuthPill = RECT{ 286, 13, 448, 39 };
+    g.rcAuthPill = (rc.right < 1180) ? RECT{ 232, 13, 386, 39 } : RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
     if (g.auth.permission_stage == 2 && g.auth.has_trusted_installer) {
         pillBg = RGB(56, 16, 24); pillBr = COL_RED; pillFg = COL_RED_LT; pillTxt = L"TrustedInstaller + SYSTEM";
@@ -2910,9 +2914,10 @@ void PaintWindow(HWND hwnd) {
         RECT rH{ rCard.left + 12, rCard.top + 6, rCard.right - 12, rCard.top + 24 };
         DrawTextW(mem, L"Add / Configure Monitored Processes (Check/Select 1+ rows -> set Threshold/Cooldown -> click '+ Add / Update')", -1, &rH, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(mem, g.hFontSmall); SetTextColor(mem, COL_MUTED);
-        RECT l1{ rCard.left + 12,  rCard.top + 32, rCard.left + 74,  rCard.top + 56 };
-        RECT l2{ rCard.left + 306, rCard.top + 32, rCard.left + 448, rCard.top + 56 };
-        RECT l3{ rCard.left + 536, rCard.top + 32, rCard.left + 624, rCard.top + 56 };
+        bool monCompact = (rc.right < 1220);
+        RECT l1{ rCard.left + 12,  rCard.top + 32, rCard.left + (monCompact ? 66 : 74),  rCard.top + 56 };
+        RECT l2{ rCard.left + (monCompact ? 248 : 306), rCard.top + 32, rCard.left + (monCompact ? 346 : 448), rCard.top + 56 };
+        RECT l3{ rCard.left + (monCompact ? 412 : 536), rCard.top + 32, rCard.left + (monCompact ? 496 : 624), rCard.top + 56 };
         DrawTextW(mem, L"Process:", -1, &l1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         DrawTextW(mem, L"Threshold (MB):", -1, &l2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         DrawTextW(mem, L"Cooldown (s):", -1, &l3, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -3411,6 +3416,17 @@ void LayoutControls(HWND hwnd) {
 
     int tabX = 14;
     int tabWidths[NUM_TABS] = { 182, 156, 108, 208, 204, 84, 142 };
+    int totalTabW = 0;
+    for (int i = 0; i < NUM_TABS; ++i) totalTabW += tabWidths[i];
+    int availTabW = std::max(400, w - 28 - (NUM_TABS - 1) * 6);
+    if (totalTabW > availTabW) {
+        double scale = static_cast<double>(availTabW) / static_cast<double>(totalTabW);
+        int usedT = 0;
+        for (int i = 0; i < NUM_TABS; ++i) {
+            tabWidths[i] = (i == NUM_TABS - 1) ? std::max(60, availTabW - usedT) : std::max(58, static_cast<int>(tabWidths[i] * scale));
+            usedT += tabWidths[i];
+        }
+    }
     for (int i = 0; i < NUM_TABS; ++i) { place(g.btnTabs[i], tabX, 112, tabWidths[i], 32); tabX += tabWidths[i] + 6; }
 
     // Tab 0 (Memory Region Sub-Tabs: All | Monitored Process | Auto-clean)
@@ -3432,7 +3448,7 @@ void LayoutControls(HWND hwnd) {
     place(g.btnPurgeP0,    26,  h - 66, 214, 28);
     place(g.btnPurgeSbAll, 248, h - 66, 222, 28);
 
-    // Tab 1 (Exact 1:1 Python toolbar: Expand All, Collapse All, Select All, Clear, Clean, Monitor, Exclude, End Task)
+    // Tab 1: Auto-wrap right action toolbar to Row 2 when width < 1395px (zero button collision!)
     place(g.editProcSearch,  w - 294, 154, 280, 26);
     place(g.btnProcExpand,   14,      188, 84,  28);
     place(g.btnProcCollapse, 104,     188, 90,  28);
@@ -3440,28 +3456,52 @@ void LayoutControls(HWND hwnd) {
     place(g.btnProcClear,    320,     188, 78,  28);
     place(g.btnProcExport,   404,     188, 114, 28);
     place(g.btnProcSnapDiff, 524,     188, 96,  28);
-    place(g.btnProcClean,    w - 760, 188, 110, 28);
-    place(g.btnProcMonitor,  w - 644, 188, 172, 28);
-    place(g.btnProcExclude,  w - 466, 188, 144, 28);
-    place(g.btnProcRestart,  w - 316, 188, 126, 28);
-    g.rcIpBox = RECT{ w - 184, 188, w - 140, 216 };
-    place(g.btnProcKill,     w - 130, 188, 116, 28);
-    place(g.listProcs,       14,      224, w - 28, h - 254);
+    if (w >= 1395) {
+        place(g.btnProcClean,    w - 760, 188, 110, 28);
+        place(g.btnProcMonitor,  w - 644, 188, 172, 28);
+        place(g.btnProcExclude,  w - 466, 188, 144, 28);
+        place(g.btnProcRestart,  w - 316, 188, 126, 28);
+        g.rcIpBox = RECT{ w - 184, 188, w - 140, 216 };
+        place(g.btnProcKill,     w - 130, 188, 116, 28);
+        place(g.listProcs,       14,      224, w - 28, h - 254);
+    } else {
+        int ry2 = 222;
+        place(g.btnProcClean,    14,      ry2, 110, 28);
+        place(g.btnProcMonitor,  130,     ry2, 172, 28);
+        place(g.btnProcExclude,  308,     ry2, 144, 28);
+        place(g.btnProcRestart,  458,     ry2, 126, 28);
+        g.rcIpBox = RECT{ 590, ry2, 634, ry2 + 28 };
+        place(g.btnProcKill,     642,     ry2, 116, 28);
+        place(g.listProcs,       14,      258, w - 28, h - 288);
+    }
 
-    // Tab 2 CPU toggles
-    place(g.btnPerfOverall, 610, 166, 128, 26);
-    place(g.btnPerfLogical, 744, 166, 148, 26);
-    place(g.chkPerfKernel,  900, 168, 175, 22);
+    // Tab 2 CPU toggles (cleanly anchored so Show Kernel Times never clips at 1024px)
+    int cpuRight = std::max(760, w - 14);
+    place(g.btnPerfOverall, cpuRight - 458, 166, 128, 26);
+    place(g.btnPerfLogical, cpuRight - 324, 166, 148, 26);
+    place(g.chkPerfKernel,  cpuRight - 170, 168, 166, 22);
 
-    // Tab 3
-    place(g.comboMonProc,    94,  186, 214, 220);
-    place(g.editMonThresh,   468, 186, 72,  26);
-    place(g.editMonCooldown, 646, 186, 68,  26);
-    place(g.btnMonAdd,       726, 186, 130, 26);
-    place(g.btnMonSelAll,    26,  218, 132, 24);
-    place(g.btnMonClear,     166, 218, 116, 24);
-    place(g.btnMonRemove,    290, 218, 156, 24);
-    place(g.btnMonCleanNow,  454, 218, 160, 24);
+    // Tab 3 (Compact when w < 1220 so MONITORED RAM CLEAN toggle card fits cleanly inside card!)
+    bool monCompact = (w < 1220);
+    if (!monCompact) {
+        place(g.comboMonProc,    94,  186, 214, 220);
+        place(g.editMonThresh,   468, 186, 72,  26);
+        place(g.editMonCooldown, 646, 186, 68,  26);
+        place(g.btnMonAdd,       726, 186, 130, 26);
+        place(g.btnMonSelAll,    26,  218, 132, 24);
+        place(g.btnMonClear,     166, 218, 116, 24);
+        place(g.btnMonRemove,    290, 218, 156, 24);
+        place(g.btnMonCleanNow,  454, 218, 160, 24);
+    } else {
+        place(g.comboMonProc,    82,  186, 176, 220);
+        place(g.editMonThresh,   364, 186, 56,  26);
+        place(g.editMonCooldown, 514, 186, 54,  26);
+        place(g.btnMonAdd,       576, 186, 116, 26);
+        place(g.btnMonSelAll,    26,  218, 126, 24);
+        place(g.btnMonClear,     158, 218, 112, 24);
+        place(g.btnMonRemove,    276, 218, 148, 24);
+        place(g.btnMonCleanNow,  430, 218, 152, 24);
+    }
     place(g.listMonitored,   14,  254, w - 28, h - 284);
 
     // Tab 4
@@ -4086,7 +4126,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CLEAN_COMPLETE: {
         bool waitingBg = (wParam != 0) && g.bg_drain_active;
-        // v8.9 FIX: Always re-enable clean buttons as soon as foreground finishes (~1-2s).
+        // v8.9.1 FIX: Always re-enable clean buttons as soon as foreground finishes (~1-2s).
         // If BG_DRAIN is active, keep region progress bars updating live in-place without locking the user out!
         EnableWindow(g.btnQuickClean, TRUE); EnableWindow(g.btnRunClean, TRUE);
         if (g.btnPurgeP0) EnableWindow(g.btnPurgeP0, TRUE);
@@ -4107,7 +4147,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v8.9", msgB);
+                UpdateTrayIcon(L"System Memory Manager v8.9.1", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -4745,7 +4785,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             uint32_t cd = static_cast<uint32_t>(std::max(5, _wtoi(cBuf)));
             auto selIdx = GetSelectedMonitoredIndices();
             if (selIdx.size() > 1) {
-                // v8.9 FIX: Bulk update Threshold & Cooldown for ALL checked/selected monitored processes!
+                // v8.9.1 FIX: Bulk update Threshold & Cooldown for ALL checked/selected monitored processes!
                 for (int idx : selIdx) {
                     if (idx >= 0 && static_cast<size_t>(idx) < g.cfg.monitored.size()) {
                         g.cfg.monitored[idx].threshold_mb = mb;
@@ -4842,7 +4882,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.9", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.9.1", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -4964,7 +5004,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v8.9 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v8.9.1 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr

@@ -1,3 +1,20 @@
+# System Memory Manager v8.9.1 — Changelog (2026-12-06)
+
+## Windows VM Full-Feature Tally, Issue #5 Responsive Fix & Control Division Compliance
+- **Resolved Issue #5 (Narrow-Window `< 1100 px` Responsive Layout):**
+  - Made top header 3-stage authority slider (`DrawAuthoritySliderCard`) and authority pill dynamically clamp so `Standard User — Administrator — TI` never overlaps `Auto-Clean` or `Quick Clean RAM` at `1024×768`.
+  - Added proportional scaling for the 7-tab bar so `TRACE Log Console` never clips on narrow viewports.
+  - Added automatic 2-row toolbar wrapping for Tab 1 (`Process Memory`) below `1395 px` width (zero button overlap).
+  - Anchored Tab 2 CPU toggles cleanly from the right edge so `Show Kernel Times` never clips.
+  - Compacted Tab 3 inputs and `DrawMonitoredSliderCard` below `1220 px` so `MONITORED RAM CLEAN` stays 100% inside the header card.
+- **Expanded Native Windows VM LBBDSA Suite (18/18 Programmatic Feature & Mechanism Tests + 11 Live Native Windows GUI Screenshots):**
+  - Verified all 3 Authority Stages (0/1/2), all 10 Ring-0 NTAPI memory regions (individual + combined + all 4 presets + Fast & Deep Sync), `CleanSingleProcess`, Hard-WS Exclusion Shield, `SuspendProcess`/`ResumeProcess`, `SetProcessPriority`, `RestartProcessByPid` (IP=OFF & IP=ON), `TerminateProcessForce`/`TerminateProcessTree`, Hardware Telemetry, Config round-trip, and TRACE logging.
+- **Control Division CI/CD Alignment:**
+  - Updated `smm_github_sync.py` to default to canonical `github_token - System-Memory-Manager.json` in `/working_dir/.shared_gdrive_vault/`.
+  - Updated `.github/workflows/ci_build_and_release.yml` to automatically query & link GitHub Issues in Permanent Release notes with zero warning/deprecation annotations.
+
+---
+
 # System Memory Manager v8.9 — Changelog (2026-11-29)
 
 ## LBBDSA Loop 1 + Loop 2 Verified Fixes

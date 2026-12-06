@@ -65,7 +65,7 @@ def cmd_pull_release(cfg, dest: pathlib.Path):
 def cmd_publish(cfg, tag: str, message: str):
     repo = cfg["repo"]
     tok  = cfg["token"]
-    branch = cfg.get("branch", "Master")
+    branch = "Master" if cfg.get("branch", "Master").lower() == "master" else cfg.get("branch", "Master")
     subprocess.run(["git", "add", "-A"], check=True)
     subprocess.run(["git", "commit", "-m", message], check=False)
     remote = f"https://x-access-token:{tok}@github.com/{repo}.git"

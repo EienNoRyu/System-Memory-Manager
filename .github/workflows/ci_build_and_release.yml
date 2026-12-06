@@ -139,8 +139,18 @@ jobs:
           VER_UNDER: ${{ steps.meta.outputs.ver_under }}
         run: |
           $zipName = "SystemMemoryManager_v$($env:VER_UNDER)_Cpp23_Native_Ring0_Win64.zip"
+          $issuesJson = gh issue list --state all --limit 25 --json number,title,state,url | ConvertFrom-Json
+          $issueLines = @()
+          foreach ($iss in $issuesJson) {
+            $badge = if ($iss.state -eq "CLOSED") { "[Resolved]" } else { "[Tracked]" }
+            $issueLines += "- $badge [#$($iss.number) $($iss.title)]($($iss.url))"
+          }
+          if ($issueLines.Count -eq 0) { $issueLines = @("- No tracked issues.") }
           $notes = @(
             "## System Memory Manager $($env:TAG) — Pure C++23 Native Ring-0 Engine (Win64)",
+            "",
+            "### Tracked & Resolved GitHub Issues",
+            ($issueLines -join "`n"),
             "",
             "100% natively compiled and LBBDSA-verified on **Windows (`windows-latest`)**.",
             "",

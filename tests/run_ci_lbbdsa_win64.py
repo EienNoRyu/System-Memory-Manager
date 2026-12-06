@@ -1,9 +1,7 @@
 import ctypes
 import ctypes.wintypes as wt
-import os
 import pathlib
 import subprocess
-import sys
 import time
 from PIL import Image, ImageGrab
 
@@ -42,7 +40,6 @@ def find_smm_hwnd():
     return found[0] if found else None
 
 def capture_hwnd(hwnd, out_png: pathlib.Path, include_popups=False):
-    # Bring to front and capture using PrintWindow (PW_RENDERFULLCONTENT=2) with ImageGrab fallback
     user32.SetForegroundWindow(hwnd)
     time.sleep(0.25)
     rc = RECT()
@@ -81,32 +78,42 @@ def capture_hwnd(hwnd, out_png: pathlib.Path, include_popups=False):
     img.save(out_png)
     return w, h
 
-def client_to_screen(hwnd, cx, cy):
-    pt = POINT(cx, cy)
-    user32.ClientToScreen(hwnd, ctypes.byref(pt))
-    return pt.x, pt.y
+def tab_center_x(cw: int, idx: int) -> int:
+    tw = [182, 156, 108, 208, 204, 84, 142]
+    tot = sum(tw)
+    avail = max(400, cw - 28 - 6 * 6)
+    if tot > avail:
+        scale = avail / tot
+        used = 0
+        for i in range(7):
+            tw[i] = max(60, avail - used) if i == 6 else max(58, int(tw[i] * scale))
+            used += tw[i]
+    x = 14
+    for i in range(idx):
+        x += tw[i] + 6
+    return x + tw[idx] // 2
 
 def click_client(hwnd, cx, cy):
-    sx, sy = client_to_screen(hwnd, cx, cy)
-    user32.SetCursorPos(sx, sy)
+    pt = POINT(cx, cy)
+    user32.ClientToScreen(hwnd, ctypes.byref(pt))
+    user32.SetCursorPos(pt.x, pt.y)
     time.sleep(0.08)
-    user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+    user32.mouse_event(0x0002, 0, 0, 0, 0)
     time.sleep(0.05)
-    user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+    user32.mouse_event(0x0004, 0, 0, 0, 0)
 
-def hover_client(hwnd, cx, cy, sec=1.35):
-    sx, sy = client_to_screen(hwnd, cx, cy)
-    user32.SetCursorPos(sx, sy)
+def hover_client(hwnd, cx, cy, sec=1.4):
+    pt = POINT(cx, cy)
+    user32.ClientToScreen(hwnd, ctypes.byref(pt))
+    user32.SetCursorPos(pt.x, pt.y)
     time.sleep(sec)
 
 def send_ctrl_a_and_type(text: str):
-    # Ctrl+A
     user32.keybd_event(0x11, 0, 0, 0)
     user32.keybd_event(0x41, 0, 0, 0)
     user32.keybd_event(0x41, 0, 2, 0)
     user32.keybd_event(0x11, 0, 2, 0)
     time.sleep(0.05)
-    # Backspace
     user32.keybd_event(0x08, 0, 0, 0)
     user32.keybd_event(0x08, 0, 2, 0)
     time.sleep(0.05)
@@ -117,17 +124,16 @@ def send_ctrl_a_and_type(text: str):
         time.sleep(0.03)
 
 def main():
-    # Seed isolated CI config.ini (with v8.8-style disabled 0| rules to prove v8.9 auto-recovery!)
     (ROOT / "config.ini").write_text(
         "[General]\nMask=1023\nMaskMonitored=283\nMaskAutoClean=1023\nFast1sMode=1\nPermissionStage=2\n"
-        "[Window]\nX=20\nY=20\nW=1440\nH=860\nMaximized=0\n"
+        "[Window]\nX=10\nY=10\nW=1440\nH=860\nMaximized=0\n"
         "[Monitored]\nEnabled=1\nCount=3\n"
         "Item0=0|svchost.exe|C:\\Windows\\System32\\svchost.exe|250|30\n"
         "Item1=0|explorer.exe|C:\\Windows\\explorer.exe|250|30\n"
         "Item2=0|brave.exe|C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe|250|30\n"
         "[Excluded]\nCount=2\n"
-        "Item0=explorer.exe|C:\\Windows\\explorer.exe|2026-12-04 12:00:00\n"
-        "Item1=ffmpeg.exe|C:\\tools\\ffmpeg.exe|2026-12-04 12:01:00\n",
+        "Item0=explorer.exe|C:\\Windows\\explorer.exe|2026-12-06 12:00:00\n"
+        "Item1=ffmpeg.exe|C:\\tools\\ffmpeg.exe|2026-12-06 12:01:00\n",
         encoding="utf-8",
     )
 
@@ -148,67 +154,72 @@ def main():
         cw, ch = rcC.right, rcC.bottom
         log(f"[GUI] Launched SystemMemoryManager.exe HWND=0x{hwnd:X} client={cw}x{ch}")
 
-        # 1. Tab 0 All
+        # 1. Tab 0: All, Monitored Process, Auto-clean sub-tabs
         capture_hwnd(hwnd, EVID / "01_tab0_all.png")
-        log("[GUI] Captured 01_tab0_all.png")
-
-        # 2. Tab 0 Monitored Process sub-tab
-        click_client(hwnd, 900, 198)
-        time.sleep(0.8)
+        rw = max(420, cw - 506 - 24)
+        rtw = (rw - 12) // 3
+        click_client(hwnd, 506 + rtw + 6 + rtw // 2, 196)
+        time.sleep(0.6)
         capture_hwnd(hwnd, EVID / "02_tab0_mon_subtab.png")
+        click_client(hwnd, 506 + 2 * (rtw + 6) + rtw // 2, 196)
+        time.sleep(0.6)
+        capture_hwnd(hwnd, EVID / "03_tab0_auto_subtab.png")
 
-        # 3. Tab 1 Process Memory + 1.35s IP Hover Popup
-        click_client(hwnd, 265, 126)
+        # 2. Tab 1: Process Memory + 1.4s IP hover popup + IP glow toggle
+        click_client(hwnd, tab_center_x(cw, 1), 128)
         time.sleep(1.5)
-        capture_hwnd(hwnd, EVID / "03_tab1_processes.png")
-        hover_client(hwnd, cw - 162, 202, 1.4)
-        capture_hwnd(hwnd, EVID / "04_tab1_ip_hover_popup.png", include_popups=True)
-        # Toggle IP glow ON
-        click_client(hwnd, cw - 162, 202)
+        capture_hwnd(hwnd, EVID / "04_tab1_processes.png")
+        ip_x = (cw - 162) if cw >= 1395 else 612
+        ip_y = 202 if cw >= 1395 else 236
+        hover_client(hwnd, ip_x, ip_y, 1.4)
+        capture_hwnd(hwnd, EVID / "05_tab1_ip_hover_popup.png", include_popups=True)
+        click_client(hwnd, ip_x, ip_y)  # Toggle IP glow ON
         time.sleep(0.4)
 
-        # 4. Tab 2 Performance
-        click_client(hwnd, 410, 126)
+        # 3. Tab 2: Performance (CPU + Memory sidebar click)
+        click_client(hwnd, tab_center_x(cw, 2), 128)
         time.sleep(1.2)
-        capture_hwnd(hwnd, EVID / "05_tab2_performance.png")
-
-        # 5. Tab 3 Monitored Auto-Clean + Select All + Bulk Cooldown 75s
-        click_client(hwnd, 575, 126)
-        time.sleep(1.2)
-        click_client(hwnd, 90, 230)  # Select All (Ctrl+A)
+        capture_hwnd(hwnd, EVID / "06_tab2_perf_cpu.png")
+        click_client(hwnd, 120, 290)  # Memory sidebar card
         time.sleep(0.8)
-        click_client(hwnd, 680, 199)  # Cooldown edit box
+        capture_hwnd(hwnd, EVID / "07_tab2_perf_memory.png")
+
+        # 4. Tab 3: Monitored Auto-Clean + Select All + Bulk Cooldown 75s
+        click_client(hwnd, tab_center_x(cw, 3), 128)
+        time.sleep(1.2)
+        monCompact = (cw < 1220)
+        click_client(hwnd, 88, 230)  # Select All (Ctrl+A)
+        time.sleep(0.7)
+        click_client(hwnd, 540 if monCompact else 680, 199)  # Cooldown edit box
         time.sleep(0.2)
         send_ctrl_a_and_type("75")
         time.sleep(0.2)
-        click_client(hwnd, 790, 199)  # + Add / Update
+        click_client(hwnd, 634 if monCompact else 790, 199)  # + Add / Update
         time.sleep(1.0)
-        capture_hwnd(hwnd, EVID / "06_tab3_monitored_selall_bulk.png")
+        capture_hwnd(hwnd, EVID / "08_tab3_monitored_selall_bulk.png")
 
-        # Verify config.ini persisted bulk cooldown 75 and enabled=1
         cfg_txt = (ROOT / "config.ini").read_text(encoding="utf-8", errors="replace")
         ok_bulk = ("|250|75" in cfg_txt and "Item0=1|" in cfg_txt and "Item1=1|" in cfg_txt and "Item2=1|" in cfg_txt)
         log(f"[GUI] Tab 3 Select All + Bulk Cooldown 75s persistence: {'PASS' if ok_bulk else 'FAIL'}")
         if not ok_bulk:
             raise RuntimeError("Bulk cooldown 75s or auto-enabled recovery did not persist to config.ini!")
 
-        # 6. Tab 4 Excluded
-        click_client(hwnd, 775, 126)
+        # 5. Tab 4: Excluded
+        click_client(hwnd, tab_center_x(cw, 4), 128)
         time.sleep(1.0)
-        capture_hwnd(hwnd, EVID / "07_tab4_excluded.png")
+        capture_hwnd(hwnd, EVID / "09_tab4_excluded.png")
 
-        # 7. Tab 5 Settings
-        click_client(hwnd, 920, 126)
+        # 6. Tab 5: Settings
+        click_client(hwnd, tab_center_x(cw, 5), 128)
         time.sleep(1.0)
-        capture_hwnd(hwnd, EVID / "08_tab5_settings.png")
+        capture_hwnd(hwnd, EVID / "10_tab5_settings.png")
 
-        # 8. Tab 6 TRACE Log Console
-        click_client(hwnd, 1040, 126)
+        # 7. Tab 6: TRACE Log Console
+        click_client(hwnd, tab_center_x(cw, 6), 128)
         time.sleep(1.0)
-        capture_hwnd(hwnd, EVID / "09_tab6_trace_logs.png")
-        log("[GUI] All 9 native Windows GUI screenshots captured cleanly.")
+        capture_hwnd(hwnd, EVID / "11_tab6_trace_logs.png")
+        log("[GUI] All 11 native Windows GUI screenshots captured cleanly.")
     finally:
-        # Strict Anti-Spam / Privacy Process-Tree Teardown
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["taskkill", "/F", "/T", "/IM", "SystemMemoryManager.exe"],
