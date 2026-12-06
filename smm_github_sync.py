@@ -77,7 +77,7 @@ def cmd_publish(cfg, tag: str, message: str):
 
 def main():
     ap = argparse.ArgumentParser(description="System Memory Manager GitHub CI/CD Controller")
-    ap.add_argument("--config", default="/working_dir/.shared_github_vault/github_token_smm.json")
+    ap.add_argument("--config", default="/working_dir/.shared_gdrive_vault/github_token - System-Memory-Manager.json")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     p_pub = sub.add_parser("publish")
