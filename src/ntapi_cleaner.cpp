@@ -2027,7 +2027,7 @@ bool RestartProcessByPid(DWORD pid, const std::wstring& exe_path_in, const std::
             tokCmd.push_back(L'\0');
             launched = CreateProcessWithTokenW(
                 hPrimTok,
-                LOGON_WITH_PROFILE,
+                (targetStage == 0) ? LOGON_WITH_PROFILE : 0,
                 exePath.c_str(),
                 tokCmd.data(),
                 CREATE_DEFAULT_ERROR_MODE,

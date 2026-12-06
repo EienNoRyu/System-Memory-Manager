@@ -16,6 +16,7 @@ concurrency:
 jobs:
   windows-build-lbbdsa-release:
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository (SHA-256 native git clone)
         shell: pwsh
