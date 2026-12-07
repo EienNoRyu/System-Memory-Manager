@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/EienNoRyu/System-Memory-Manager/releases/latest"><img src="https://img.shields.io/github/v/release/EienNoRyu/System-Memory-Manager?style=for-the-badge&color=22c55e" alt="Latest Release"/></a>
-  <a href="https://github.com/EienNoRyu/System-Memory-Manager/actions/workflows/ci_build_and_release.yml"><img src="https://img.shields.io/github/actions/workflow/status/EienNoRyu/System-Memory-Manager/ci_build_and_release.yml?style=for-the-badge&label=Windows%20Ring-0%20LBBDSA" alt="CI Status"/></a>
+  <a href="https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/releases/latest"><img src="https://img.shields.io/github/v/release/ShinraBanshouNoRyuushin/System-Memory-Manager?style=for-the-badge&color=22c55e" alt="Latest Release"/></a>
+  <a href="https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/actions/workflows/ci_build_and_release.yml"><img src="https://img.shields.io/github/actions/workflow/status/ShinraBanshouNoRyuushin/System-Memory-Manager/ci_build_and_release.yml?style=for-the-badge&label=Windows%20Ring-0%20LBBDSA" alt="CI Status"/></a>
   <img src="https://img.shields.io/badge/C%2B%2B-23-38bdf8?style=for-the-badge" alt="C++23"/>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=for-the-badge" alt="Windows x64"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b?style=for-the-badge" alt="MIT License"/></a>
@@ -19,7 +19,7 @@
 Paste this into **Windows PowerShell** to automatically fetch the latest LBBDSA-verified release and extract it to `SystemMemoryManager_Latest`:
 
 ```powershell
-$r = Invoke-RestMethod 'https://api.github.com/repos/EienNoRyu/System-Memory-Manager/releases/latest'; $a = $r.assets | Where-Object { $_.name -like 'SystemMemoryManager_*_Win64.zip' } | Select-Object -First 1; $z = Join-Path $env:TEMP $a.name; Invoke-WebRequest -Uri $a.browser_download_url -OutFile $z; Expand-Archive -Path $z -DestinationPath "$PWD\SystemMemoryManager_Latest" -Force; Remove-Item $z -Force; Write-Host "Ready ($($r.tag_name)): $PWD\SystemMemoryManager_Latest\SystemMemoryManager.exe" -ForegroundColor Green
+$r = Invoke-RestMethod 'https://api.github.com/repos/ShinraBanshouNoRyuushin/System-Memory-Manager/releases/latest'; $a = $r.assets | Where-Object { $_.name -like 'SystemMemoryManager_*_Win64.zip' } | Select-Object -First 1; $z = Join-Path $env:TEMP $a.name; Invoke-WebRequest -Uri $a.browser_download_url -OutFile $z; Expand-Archive -Path $z -DestinationPath "$PWD\SystemMemoryManager_Latest" -Force; Remove-Item $z -Force; Write-Host "Ready ($($r.tag_name)): $PWD\SystemMemoryManager_Latest\SystemMemoryManager.exe" -ForegroundColor Green
 ```
 
 ---
@@ -65,7 +65,7 @@ cmake --build build --config Release
 ---
 
 ## Automated Native Windows LBBDSA CI/CD
-Every push runs on a real **`windows-latest`** runner in [GitHub Actions](https://github.com/EienNoRyu/System-Memory-Manager/actions):
+Every push runs on a real **`windows-latest`** runner in [GitHub Actions](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/actions):
 1. Compiles `SystemMemoryManager.exe` with `-O2 -std=c++23 -Wall -Wextra -Wshadow -Wformat=2 -Wunused` (0 warnings).
 2. Executes `test_smm_ring0_lbbdsa.exe` against real Windows kernel memory lists, `TrustedInstaller` escalation, and synthetic 320 MB / 256 MB test processes.
 3. Launches `SystemMemoryManager.exe` live, automates all 7 tabs + hover/selection/bulk-cooldown interactions, captures native Windows screenshots, enforces `taskkill /F /T` (0 lingering processes), and publishes a Permanent GitHub Release with `SHA256SUMS.txt`.
