@@ -394,7 +394,7 @@ int ParallelTrimProcesses(std::vector<PidEntry>& entries, int& failed_out) {
     }
     for (int t = 0; t < active; ++t) {
         if (threads[t]) {
-            WaitForSingleObject(threads[t], 3000);
+            WaitForSingleObject(threads[t], INFINITE);
             CloseHandle(threads[t]);
         }
     }
@@ -1050,6 +1050,8 @@ static void QueryProcessTokenMetaSI(HANDLE hProc, ProcessItem& item) {
 }
 
 std::vector<ProcessItem> EnumerateProcessesHierarchical() {
+    static std::mutex enum_mtx;
+    std::lock_guard<std::mutex> enum_lk(enum_mtx);
     static std::unordered_map<DWORD, ULONGLONG> prev_proc_time;
     struct PrevIo { uint64_t r = 0; uint64_t w = 0; uint64_t o = 0; };
     static std::unordered_map<DWORD, PrevIo> prev_io_map;
