@@ -4023,6 +4023,7 @@ void CreateUI(HWND hwnd) {
     SwitchTab(0);
 }
 
+struct StartupWarmupPayload { HardwareTelemetry hw; std::vector<ProcessItem> procs; };
 static UINT g_wmTaskbarCreated = 0;
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -4033,7 +4034,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     switch (msg) {
-    case WM_CREATE:
+    case WM_CREATE: {
         g.hwnd = hwnd;
         g.auth_anim_pos = static_cast<float>(g.auth.permission_stage) * 0.5f;
         g.hwndIpPopup = CreateWindowExW(
@@ -4044,7 +4045,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g.mon_anim_pos  = g.cfg.monitored_clean_enabled ? 1.0f : 0.0f;
         CreateUI(hwnd);
         LayoutControls(hwnd);
-        auto tCreate0 = std::chrono::steady_clock::now();
+        uint64_t tCreate0 = GetTickCount64();
         g.stats = QueryMemoryStats();
         UpdateTabLabels();
         g.perf_last_sample_ms = GetTickCount64(); g.hist_cpu.push_back(g.stats.cpu_pct);
@@ -4057,16 +4058,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         // v9.1.0 FIX (#20): Offload slow GPU_PDH init (1.3-3.4s) & initial 400-process scan (0.7-3.5s)
         // to an async background thread so the GUI window appears in < 250 ms!
-        struct StartupWarmupPayload { HardwareTelemetry hw; std::vector<ProcessItem> procs; };
         HANDLE hWarm = CreateThread(nullptr, 0, [](LPVOID pHwnd) -> DWORD {
             HWND target = static_cast<HWND>(pHwnd);
             try {
-                auto tW0 = std::chrono::steady_clock::now();
+                uint64_t tW0 = GetTickCount64();
                 ScopedThreadAuthority auth;
                 auto* payload = new StartupWarmupPayload{};
                 payload->hw    = QueryHardwareTelemetry();
                 payload->procs = EnumerateProcessesHierarchical();
-                auto msW = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tW0).count();
+                uint64_t msW = GetTickCount64() - tW0;
                 LogEvent(LogLevel::INFO, L"STARTUP", L"Async telemetry warmup completed in " + std::to_wstring(msW) +
                          L" ms (" + std::to_wstring(payload->procs.size()) + L" procs).");
                 if (!g_shutting_down.load(std::memory_order_relaxed) && target && IsWindow(target)) {
@@ -4080,7 +4080,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }, hwnd, 0, nullptr);
         if (hWarm) CloseHandle(hWarm);
-        auto initMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tCreate0).count();
+        uint64_t initMs = GetTickCount64() - tCreate0;
         LogEvent(LogLevel::INFO, L"STARTUP", L"Cold GUI WM_CREATE ready in " + std::to_wstring(initMs) + L" ms (async warmup dispatched).");
         g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         if (g_wmTaskbarCreated) {
@@ -4094,9 +4094,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         ApplyRefreshTimer(hwnd);
         SetTimer(hwnd, TIMER_ANIM, 16, nullptr);
         return 0;
+    }
 
     case WM_STARTUP_DATA_READY: {
-        struct StartupWarmupPayload { HardwareTelemetry hw; std::vector<ProcessItem> procs; };
         auto* payload = reinterpret_cast<StartupWarmupPayload*>(lParam);
         if (payload) {
             g.hw = std::move(payload->hw);
