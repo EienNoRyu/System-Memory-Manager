@@ -1933,8 +1933,19 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                             LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"Anti-Thrash cooldown active (<3s since last disk flush) — skipped redundant Registry/VolFlush/Modified storm.");
                         }
 
-                        // v9.1.0 FAST MODIFIED-FIRST BG_DRAIN (zero kernel PFN/NTFS lock contention!):
-                        // Stage 1: Flush ModifiedPageList IMMEDIATELY (eliminates the 6s serial wait behind VolFlush/Combine!)
+                        // Stage 1: CombinePhysicalMemory (RAM-only, ~80ms, zero disk stall)
+                        if ((m & REDUCT_COMBINE_MEMORY_LISTS) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
+                            auto tCb0 = std::chrono::steady_clock::now();
+                            bgNotify(9, 1);
+                            SMM_MEMORY_COMBINE_INFORMATION_EX cb{};
+                            NTSTATUS_T stc = ntBg.NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, &cb, sizeof(cb));
+                            double cbMs = ElapsedMs(tCb0);
+                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"CombinePhysicalMemory NTSTATUS=" + FormatHexStatus(stc) +
+                                     L" Pages=" + std::to_wstring(cb.PagesCombined) + L" (" + std::to_wstring(static_cast<int>(cbMs)) + L" ms)");
+                            bgNotify(9, 2, cbMs);
+                        }
+
+                        // Stage 2: Flush ModifiedPageList BEFORE VolFlush (eliminates 3.5-5.6s serial VolFlush stall!)
                         if ((m & REDUCT_MODIFIED_LIST) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
                             auto tMod0 = std::chrono::steady_clock::now();
                             bgNotify(8, 1);
@@ -1959,18 +1970,6 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                                 }
                             }
                             bgNotify(8, 2, ElapsedMs(tMod0));
-                        }
-
-                        // Stage 2: CombinePhysicalMemory (RAM-only, after ModifiedList is drained)
-                        if ((m & REDUCT_COMBINE_MEMORY_LISTS) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
-                            auto tCb0 = std::chrono::steady_clock::now();
-                            bgNotify(9, 1);
-                            SMM_MEMORY_COMBINE_INFORMATION_EX cb{};
-                            NTSTATUS_T stc = ntBg.NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, &cb, sizeof(cb));
-                            double cbMs = ElapsedMs(tCb0);
-                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"CombinePhysicalMemory NTSTATUS=" + FormatHexStatus(stc) +
-                                     L" Pages=" + std::to_wstring(cb.PagesCombined) + L" (" + std::to_wstring(static_cast<int>(cbMs)) + L" ms)");
-                            bgNotify(9, 2, cbMs);
                         }
 
                         // Stage 3: Parallel RegistryReconciliation (0x9B) + VolFlush (0x080, FAT32 ADMIN-direct)
@@ -2453,9 +2452,9 @@ KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs, size_t max_tags) {
             buf.resize(retLen + 65536);
             st = nt.NtQuerySystemInformation(SystemPoolTagInformation, buf.data(), static_cast<ULONG>(buf.size()), &retLen);
         }
-        if (st == SMM_STATUS_SUCCESS && retLen >= sizeof(ULONG)) {
+        if (st == SMM_STATUS_SUCCESS && retLen >= offsetof(SMM_SYSTEM_POOLTAG_INFORMATION, TagInfo)) {
             auto* info = reinterpret_cast<const SMM_SYSTEM_POOLTAG_INFORMATION*>(buf.data());
-            ULONG maxFit = static_cast<ULONG>((retLen - sizeof(ULONG)) / sizeof(SMM_SYSTEM_POOLTAG));
+            ULONG maxFit = static_cast<ULONG>((retLen - offsetof(SMM_SYSTEM_POOLTAG_INFORMATION, TagInfo)) / sizeof(SMM_SYSTEM_POOLTAG));
             ULONG cnt = std::min(info->Count, maxFit);
             snap.top_pool_tags.reserve(cnt);
             for (ULONG i = 0; i < cnt; ++i) {

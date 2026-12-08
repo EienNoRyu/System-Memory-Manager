@@ -55,6 +55,7 @@ static bool SpawnMemHog(const std::wstring& exePath, int mb, const std::wstring&
 }
 
 int wmain() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("==========================================================================\n");
     std::printf("  System Memory Manager v9.0.0 — Exhaustive Windows VM Feature Tally Suite\n");
     std::printf("==========================================================================\n");
