@@ -3130,7 +3130,7 @@ void DrawLeakHunterGraphs(HDC hdc, RECT rc) {
         int nameW = std::min(120, (w2 - 20) * 38 / 100);
         int valW  = 86;
         int bLeft = c2.left + 10 + nameW + 4;
-        int bRight = std::max(bLeft + 20, c2.right - 10 - valW);
+        int bRight = std::max<int>(bLeft + 20, static_cast<int>(c2.right) - 10 - valW);
         RECT tr{ c2.left + 10, ry, c2.left + 10 + nameW, ry + 16 };
         SetTextColor(hdc, e->is_protected ? COL_MUTED : COL_TEXT);
         DrawTextW(hdc, e->name.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -3163,7 +3163,7 @@ void DrawLeakHunterGraphs(HDC hdc, RECT rc) {
         int lblW = std::min(132, (w3 - 20) * 42 / 100);
         int valW = 68;
         int bLeft = c3.left + 10 + lblW + 4;
-        int bRight = std::max(bLeft + 20, c3.right - 10 - valW);
+        int bRight = std::max<int>(bLeft + 20, static_cast<int>(c3.right) - 10 - valW);
         RECT tr{ c3.left + 10, ry, c3.left + 10 + lblW, ry + 16 };
         SetTextColor(hdc, COL_TEXT);
         std::wstring plbl = pt.tag + (pt.driver_name.empty() ? L"" : (L" " + pt.driver_name));
@@ -5282,10 +5282,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else {
                 uint64_t estWs = 0;
                 for (const auto& t : targets) if (!t.is_protected) estWs += t.working_set;
-                std::wstring msg = L"Batch Restart " + std::to_wstring(targets.size()) + L" selected/checked target(s) (~" +
+                std::wstring promptMsg = L"Batch Restart " + std::to_wstring(targets.size()) + L" selected/checked target(s) (~" +
                                    FormatBytes(static_cast<int64_t>(estWs)) + L" Physical RAM)?\n\n"
                                    L"svchost.exe hosts will restart their specific Windows service safely; protected OS processes are skipped.";
-                if (MessageBoxW(hwnd, msg.c_str(), L"Confirm Batch Restart", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                if (MessageBoxW(hwnd, promptMsg.c_str(), L"Confirm Batch Restart", MB_YESNO | MB_ICONQUESTION) == IDYES) {
                     auto br = BatchRestartTargets(targets, g.cfg.restart_inherit_privs);
                     RefreshLeakHunterUI();
                     SetStatusToast(br.summary);
@@ -5299,10 +5299,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else {
                 uint64_t estWs = 0;
                 for (const auto& t : targets) if (!t.is_protected) estWs += t.working_set;
-                std::wstring msg = L"Permanently TERMINATE (single-way, no restart) " + std::to_wstring(targets.size()) +
+                std::wstring termMsg = L"Permanently TERMINATE (single-way, no restart) " + std::to_wstring(targets.size()) +
                                    L" target(s) to immediately reclaim ~" + FormatBytes(static_cast<int64_t>(estWs)) +
                                    L" Physical RAM?\n\nProtected OS processes are strictly skipped.";
-                if (MessageBoxW(hwnd, msg.c_str(), L"Confirm Single-Way Terminate", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                if (MessageBoxW(hwnd, termMsg.c_str(), L"Confirm Single-Way Terminate", MB_YESNO | MB_ICONWARNING) == IDYES) {
                     auto tr = BatchTerminateTargets(targets);
                     RefreshLeakHunterUI();
                     SetStatusToast(tr.summary);
