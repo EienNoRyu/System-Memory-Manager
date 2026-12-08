@@ -262,7 +262,7 @@ def main():
         snap_v94()
 
         cfg_hk = (ROOT / "config.ini").read_text(encoding="utf-8", errors="replace")
-        hk_ok = ("GlobalHotkeyMods=7" in cfg_hk and "GlobalHotkeyVk=120" in cfg_hk)
+        hk_ok = ("GlobalHotkeyMods=7" in cfg_hk and "GlobalHotkeyVK=120" in cfg_hk)
         log(f"[GUI-HOTKEY] Macro Recording Ctrl+Alt+Shift+F9 persistence: {'PASS' if hk_ok else 'FAIL'}")
         if not hk_ok:
             raise RuntimeError("Macro Hotkey Ctrl+Alt+Shift+F9 did not persist to config.ini!")
