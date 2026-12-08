@@ -123,15 +123,33 @@ static void CaptureExcludedHotRanges(const std::vector<std::pair<DWORD, std::wst
 
 static void RewarmExcludedProcesses(std::vector<ExcludedRewarmState>& states) {
     auto fnPrefetch = GetPrefetchVirtualMemoryFn();
+    constexpr SIZE_T kChunkBytes = 1024ULL * 1024ULL; // 1 MB reusable scratch buffer for zero-I/O soft-faults
+    std::vector<uint8_t> scratch(kChunkBytes);
     for (auto& st : states) {
         if (!st.hProc) continue;
         PROCESS_MEMORY_COUNTERS pmcR0{};
         uint64_t ws_after_r0 = 0;
         if (GetProcessMemoryInfo(st.hProc, &pmcR0, sizeof(pmcR0))) ws_after_r0 = pmcR0.WorkingSetSize;
 
-        BOOL okPf = FALSE;
+        // 1. Hint OS prefetcher for file-backed/image ranges
         if (fnPrefetch && !st.ranges.empty()) {
-            okPf = fnPrefetch(st.hProc, static_cast<ULONG_PTR>(st.ranges.size()), st.ranges.data(), 0);
+            fnPrefetch(st.hProc, static_cast<ULONG_PTR>(st.ranges.size()), st.ranges.data(), 0);
+        }
+        // 2. Deterministic KeStackAttachProcess soft-fault Re-Warm via ReadProcessMemory:
+        //    pulls private & image pages straight back from Standby/Transition into active Working Set with 0 disk I/O!
+        SIZE_T totalTouched = 0;
+        for (const auto& rg : st.ranges) {
+            uintptr_t cur = reinterpret_cast<uintptr_t>(rg.VirtualAddress);
+            SIZE_T rem = rg.NumberOfBytes;
+            while (rem > 0) {
+                SIZE_T chunk = std::min<SIZE_T>(rem, kChunkBytes);
+                SIZE_T got = 0;
+                if (ReadProcessMemory(st.hProc, reinterpret_cast<LPCVOID>(cur), scratch.data(), chunk, &got)) {
+                    totalTouched += got;
+                }
+                cur += chunk;
+                rem -= chunk;
+            }
         }
 
         PROCESS_MEMORY_COUNTERS pmcRw{};
@@ -140,8 +158,8 @@ static void RewarmExcludedProcesses(std::vector<ExcludedRewarmState>& states) {
 
         double pct = (st.ws_before > 0) ? (100.0 * static_cast<double>(ws_after_rw) / static_cast<double>(st.ws_before)) : 100.0;
         std::wostringstream oss;
-        oss << L"Ring-0 Re-Warm Shield [" << st.name << L" PID=" << st.pid << L"] ranges=" << st.ranges.size()
-            << L" prefetchOk=" << (okPf ? 1 : 0)
+        oss << L"Ring-0 Soft-Fault Re-Warm Shield [" << st.name << L" PID=" << st.pid << L"] ranges=" << st.ranges.size()
+            << L" touched=" << FormatBytes(static_cast<int64_t>(totalTouched))
             << L" BeforeWS=" << FormatBytes(static_cast<int64_t>(st.ws_before))
             << L" -> AfterRing0=" << FormatBytes(static_cast<int64_t>(ws_after_r0))
             << L" -> AfterRewarm=" << FormatBytes(static_cast<int64_t>(ws_after_rw))
@@ -1924,6 +1942,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                         if (g_cleaner_shutdown.load(std::memory_order_relaxed)) break;
                         auto tBg0 = std::chrono::steady_clock::now();
                         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                        Sleep(150);
 
                         // Anti-Thrash Cooldown Guard (#12): prevent disk-flush storms when user hammers Quick Clean rapidly
                         uint64_t nowMs = GetTickCount64();
