@@ -5494,9 +5494,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 for (const auto& t : targets) if (!t.is_protected) estWs += (t.private_working_set > 0 ? t.private_working_set : t.working_set);
                 std::wstring msgP = L"Execute Target Free RAM Plan: Restart " + std::to_wstring(targets.size()) +
                                     L" narrowed aggressor(s) to reclaim ~" + FormatBytes(static_cast<int64_t>(estWs)) +
-                                    L" Physical RAM?
-
-Protected OS processes are strictly excluded.";
+                                    L" Physical RAM?\n\nProtected OS processes are strictly excluded.";
                 if (MessageBoxW(hwnd, msgP.c_str(), L"Confirm Target Free RAM Reclaim Plan", MB_YESNO | MB_ICONQUESTION) == IDYES) {
                     auto br = BatchRestartTargets(targets, g.cfg.restart_inherit_privs);
                     g.leak_plan_active = false;
