@@ -988,7 +988,7 @@ static PeVersionCache GetCachedPeVersion(const std::wstring& exe_path) {
     }
     AcquireSRWLockExclusive(&g_pever_lock);
     if (cache.size() >= 2048) cache.clear();
-    auto [ins, _] = cache.emplace(exe_path, info);
+    cache.emplace(exe_path, info);
     ReleaseSRWLockExclusive(&g_pever_lock);
     return info;
 }

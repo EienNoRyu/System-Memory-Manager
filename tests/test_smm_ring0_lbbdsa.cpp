@@ -364,11 +364,11 @@ int wmain() {
 
     // 24. Issue #22 Verification: Per-Process Handle-Type Breakdown (0x40 + NtQueryObject) & Safe Orphan-Handle Closer
     {
-        ProcessHandleBreakdown bd = QueryProcessHandleBreakdown(piMon.dwProcessId, 32);
+        ProcessHandleBreakdown bd = QueryProcessHandleBreakdown(piExcl.dwProcessId, 32);
         uint32_t blockedClose = CloseProcessOrphanHandles(4, { reinterpret_cast<HANDLE>(0x4) });
         uint32_t closedLive = 0;
         if (!bd.closable_samples.empty()) {
-            closedLive = CloseProcessOrphanHandles(piMon.dwProcessId, { bd.closable_samples[0].handle_value });
+            closedLive = CloseProcessOrphanHandles(piExcl.dwProcessId, { bd.closable_samples[0].handle_value });
         }
         std::string topTypes;
         for (size_t i = 0; i < bd.by_type.size() && i < 4; ++i) {
