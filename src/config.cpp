@@ -49,8 +49,23 @@ AppConfig LoadAppConfig() {
     c.permission_stage         = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"PermissionStage", c.absolute_authority_on ? 2 : 1, path.c_str())), 0, 2);
     c.restart_inherit_privs    = GetPrivateProfileIntW(L"General", L"RestartInheritPrivs", 0, path.c_str()) != 0;
     c.force_ring0_ws           = GetPrivateProfileIntW(L"General", L"ForceRing0WS_V3", 0, path.c_str()) != 0;
-    c.leak_watchdog_enabled    = GetPrivateProfileIntW(L"General", L"LeakWatchdogEnabled", 0, path.c_str()) != 0;
-    c.leak_handle_threshold    = static_cast<uint32_t>(std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"LeakHandleThreshold", 10000, path.c_str())), 1000, 500000));
+    c.leak_watchdog_enabled     = GetPrivateProfileIntW(L"General", L"LeakWatchdogEnabled", 0, path.c_str()) != 0;
+    c.leak_handle_threshold     = static_cast<uint32_t>(std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"LeakHandleThreshold", 10000, path.c_str())), 1000, 500000));
+    c.workload_profiles_enabled = GetPrivateProfileIntW(L"General", L"WorkloadProfilesEnabled", 1, path.c_str()) != 0;
+    {
+        wchar_t gpBuf[1024] = {}, rpBuf[1024] = {};
+        GetPrivateProfileStringW(L"General", L"GameProfileProcs",
+            L"GenshinImpact.exe;Client-Win64-Shipping.exe;Cyberpunk2077.exe;witcher3.exe;cs2.exe",
+            gpBuf, 1023, path.c_str());
+        GetPrivateProfileStringW(L"General", L"RecorderProfileProcs",
+            L"InstantReplay.exe;ffmpeg.exe;obs64.exe;WindowsInstantReplay.exe",
+            rpBuf, 1023, path.c_str());
+        c.game_profile_procs     = gpBuf;
+        c.recorder_profile_procs = rpBuf;
+    }
+    c.comp_governor_enabled     = GetPrivateProfileIntW(L"General", L"CompGovernorEnabled", 1, path.c_str()) != 0;
+    c.comp_governor_ws_mb       = static_cast<uint32_t>(std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"CompGovernorWsMB", 512, path.c_str())), 64, 8192));
+    c.comp_governor_ratio_pct   = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"CompGovernorRatioPct", 55, path.c_str())), 30, 95);
     c.log_level                = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"LogLevel", 0, path.c_str())), 0, 2);
     c.refresh_interval_ms      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"RefreshMs", 1000, path.c_str())), 250, 10000);
 
@@ -207,6 +222,12 @@ void SaveAppConfig(const AppConfig& c) {
     putB(L"General", L"ForceRing0WS_V3", c.force_ring0_ws);
     putB(L"General", L"LeakWatchdogEnabled", c.leak_watchdog_enabled);
     putI(L"General", L"LeakHandleThreshold", static_cast<int>(c.leak_handle_threshold));
+    putB(L"General", L"WorkloadProfilesEnabled", c.workload_profiles_enabled);
+    WritePrivateProfileStringW(L"General", L"GameProfileProcs", c.game_profile_procs.c_str(), path.c_str());
+    WritePrivateProfileStringW(L"General", L"RecorderProfileProcs", c.recorder_profile_procs.c_str(), path.c_str());
+    putB(L"General", L"CompGovernorEnabled", c.comp_governor_enabled);
+    putI(L"General", L"CompGovernorWsMB", static_cast<int>(c.comp_governor_ws_mb));
+    putI(L"General", L"CompGovernorRatioPct", c.comp_governor_ratio_pct);
     putI(L"General", L"LogLevel", c.log_level);
     putI(L"General", L"RefreshMs", c.refresh_interval_ms);
 

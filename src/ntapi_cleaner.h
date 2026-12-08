@@ -192,7 +192,7 @@ bool IsFullscreenAppActive();
 std::wstring CurrentTimestampStr();
 std::vector<ProcessItem> EnumerateProcessesHierarchical();
 
-// Built-in Kernel Pool & Handle Leak Hunter (v9.1.0)
+// Built-in Kernel Pool & Handle Leak Hunter + Apex Toolkit (v9.2.0)
 struct PoolTagEntry {
     std::wstring tag;
     uint64_t     paged_bytes     = 0;
@@ -200,6 +200,9 @@ struct PoolTagEntry {
     uint64_t     paged_allocs    = 0;
     uint64_t     nonpaged_allocs = 0;
     std::wstring subsystem_hint;
+    std::wstring driver_name;
+    std::wstring driver_path;
+    std::wstring driver_version;
 };
 
 struct HandleLeakEntry {
@@ -213,6 +216,7 @@ struct HandleLeakEntry {
     uint64_t     paged_pool     = 0;
     uint64_t     private_bytes  = 0;
     bool         is_protected   = false;
+    std::vector<std::wstring> hosted_services;
 };
 
 struct KernelLeakSnapshot {
@@ -223,9 +227,80 @@ struct KernelLeakSnapshot {
     std::vector<PoolTagEntry>    top_pool_tags;
 };
 
+// Apex #1: Per-Process Handle-Type Breakdown & Safe Orphan-Handle Closer
+struct HandleTypeCount {
+    std::wstring type_name;
+    uint32_t     count = 0;
+};
+
+struct OrphanHandleItem {
+    HANDLE       handle_value   = nullptr;
+    std::wstring type_name;
+    uint32_t     granted_access = 0;
+    uint32_t     attributes     = 0;
+    bool         safe_to_close  = false;
+};
+
+struct ProcessHandleBreakdown {
+    DWORD        pid           = 0;
+    std::wstring process_name;
+    uint32_t     total_handles = 0;
+    uint32_t     closable_count = 0;
+    std::vector<HandleTypeCount>  by_type;
+    std::vector<OrphanHandleItem> closable_samples;
+};
+
+// Apex #3: Intelligent Game / Workload Profiles
+enum class WorkloadProfile : int {
+    Standard           = 0,
+    Gaming             = 1,
+    Recording          = 2,
+    GamingAndRecording = 3
+};
+
+struct WorkloadProfileState {
+    WorkloadProfile active_profile         = WorkloadProfile::Standard;
+    std::wstring    profile_label;
+    std::wstring    matched_trigger;
+    uint32_t        effective_mask         = REDUCT_MASK_ALL;
+    bool            effective_force_ring0  = false;
+    bool            pause_periodic_clean   = false;
+    int             effective_interval_sec = 300;
+};
+
+// Apex #5: Memory Compression Store Auto-Governor
+struct CompressionStoreTelemetry {
+    bool         available           = false;
+    DWORD        comp_pid            = 0;
+    uint64_t     ws_bytes            = 0;
+    uint64_t     data_in_bytes       = 0;
+    uint64_t     compressed_bytes    = 0;
+    double       ratio_pct           = 0.0;
+    int64_t      data_in_delta_bytes = 0;
+    bool         should_trim         = false;
+    bool         in_backoff          = false;
+    std::wstring reason;
+};
+
 KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs = 60, size_t max_tags = 60);
 void ResetLeakHunterBaseline();
 bool TrimSystemFileCacheOnly();
+ProcessHandleBreakdown QueryProcessHandleBreakdown(DWORD pid, size_t max_closable = 64);
+uint32_t CloseProcessOrphanHandles(DWORD pid, const std::vector<HANDLE>& handles_to_close);
+std::vector<std::wstring> QueryServicesForPid(DWORD pid);
+bool RestartWindowsServiceByName(const std::wstring& service_name, std::wstring* detail_out = nullptr);
+WorkloadProfileState EvaluateWorkloadProfile(const std::vector<ProcessItem>& procs,
+                                             uint32_t base_mask,
+                                             bool base_force_ring0,
+                                             int base_interval_sec,
+                                             const std::wstring& game_list,
+                                             const std::wstring& recorder_list);
+CompressionStoreTelemetry QueryCompressionStoreTelemetry(uint32_t ws_threshold_mb = 512,
+                                                         double ratio_degrade_pct = 55.0);
+bool RunCompressionGovernorTick(uint32_t ws_threshold_mb = 512,
+                                double ratio_degrade_pct = 55.0,
+                                int64_t* freed_out = nullptr,
+                                CompressionStoreTelemetry* telem_out = nullptr);
 
 // Centralized TRACE Logging & Utilities
 void SetActiveLogLevel(LogLevel lvl);

@@ -41,7 +41,37 @@ constexpr ULONG MemoryPurgeLowPriorityStandbyList   = 5;
 constexpr ULONG SystemStoreTrimRequest    = 21;
 constexpr ULONG MemCompressionInfoRequest = 22;
 constexpr ULONG ProcessQuotaLimits        = 1;
-constexpr ULONG SystemPoolTagInformation  = 22;  // 0x16
+constexpr ULONG SystemPoolTagInformation         = 22;  // 0x16
+constexpr ULONG SystemExtendedHandleInformation  = 64;  // 0x40
+constexpr ULONG ObjectTypeInformationClass       = 2;
+
+struct SMM_UNICODE_STRING {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR  Buffer;
+};
+
+struct SMM_OBJECT_TYPE_INFORMATION {
+    SMM_UNICODE_STRING TypeName;
+    ULONG Reserved[22];
+};
+
+struct SMM_SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX {
+    PVOID     Object;
+    ULONG_PTR UniqueProcessId;
+    ULONG_PTR HandleValue;
+    ULONG     GrantedAccess;
+    USHORT    CreatorBackTraceIndex;
+    USHORT    ObjectTypeIndex;
+    ULONG     HandleAttributes;
+    ULONG     Reserved;
+};
+
+struct SMM_SYSTEM_HANDLE_INFORMATION_EX {
+    ULONG_PTR NumberOfHandles;
+    ULONG_PTR Reserved;
+    SMM_SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX Handles[1];
+};
 
 struct SMM_SYSTEM_POOLTAG {
     UCHAR  Tag[4];
@@ -264,6 +294,7 @@ struct SMM_IO_STATUS_BLOCK {
 };
 using PFN_NtTerminateProcess       = NTSTATUS_T(NTAPI*)(HANDLE, NTSTATUS_T);
 using PFN_NtFlushBuffersFile       = NTSTATUS_T(NTAPI*)(HANDLE, SMM_IO_STATUS_BLOCK*);
+using PFN_NtQueryObject            = NTSTATUS_T(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 
 struct NtApiTable {
     PFN_NtSetSystemInformation   NtSetSystemInformation   = nullptr;
@@ -271,6 +302,7 @@ struct NtApiTable {
     PFN_NtSetInformationProcess  NtSetInformationProcess  = nullptr;
     PFN_NtTerminateProcess       NtTerminateProcess       = nullptr;
     PFN_NtFlushBuffersFile       NtFlushBuffersFile       = nullptr;
+    PFN_NtQueryObject            NtQueryObject            = nullptr;
     bool initialized = false;
 };
 
@@ -288,6 +320,7 @@ NtApiTable& GetNtApi() {
             tbl.NtSetInformationProcess  = reinterpret_cast<PFN_NtSetInformationProcess>(GetProcAddress(ntdll, "NtSetInformationProcess"));
             tbl.NtTerminateProcess       = reinterpret_cast<PFN_NtTerminateProcess>(GetProcAddress(ntdll, "NtTerminateProcess"));
             tbl.NtFlushBuffersFile       = reinterpret_cast<PFN_NtFlushBuffersFile>(GetProcAddress(ntdll, "NtFlushBuffersFile"));
+            tbl.NtQueryObject            = reinterpret_cast<PFN_NtQueryObject>(GetProcAddress(ntdll, "NtQueryObject"));
         }
         tbl.initialized = true;
     });
@@ -2426,6 +2459,269 @@ bool TrimSystemFileCacheOnly() {
     return (st == SMM_STATUS_SUCCESS);
 }
 
+namespace {
+
+struct KernelDriverInfo {
+    std::wstring name;
+    std::wstring full_path;
+    std::wstring version;
+    bool         is_microsoft_core = false;
+};
+
+static std::wstring NormalizeKernelDriverPath(const std::wstring& raw) {
+    if (raw.empty()) return L"";
+    std::wstring s = raw;
+    auto startsWithI = [](const std::wstring& a, const std::wstring& b) {
+        if (a.size() < b.size()) return false;
+        for (size_t i = 0; i < b.size(); ++i)
+            if (towlower(a[i]) != towlower(b[i])) return false;
+        return true;
+    };
+    wchar_t sysRoot[MAX_PATH] = {};
+    UINT len = GetWindowsDirectoryW(sysRoot, MAX_PATH);
+    std::wstring winDir = (len > 0 && len < MAX_PATH) ? std::wstring(sysRoot) : L"C:\\Windows";
+    if (startsWithI(s, L"\\SystemRoot\\")) {
+        s = winDir + s.substr(11);
+    } else if (startsWithI(s, L"\\??\\")) {
+        s = s.substr(4);
+    } else if (startsWithI(s, L"System32\\")) {
+        s = winDir + L"\\" + s;
+    }
+    return s;
+}
+
+static std::wstring QueryPeFileVersion(const std::wstring& path) {
+    DWORD dummy = 0;
+    DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+    if (sz == 0 || sz > 2 * 1024 * 1024) return L"";
+    std::vector<uint8_t> buf(sz);
+    if (!GetFileVersionInfoW(path.c_str(), 0, sz, buf.data())) return L"";
+    VS_FIXEDFILEINFO* ffi = nullptr;
+    UINT ffiLen = 0;
+    if (VerQueryValueW(buf.data(), L"\\", reinterpret_cast<LPVOID*>(&ffi), &ffiLen) && ffi && ffiLen >= sizeof(VS_FIXEDFILEINFO)) {
+        std::wostringstream oss;
+        oss << HIWORD(ffi->dwFileVersionMS) << L"." << LOWORD(ffi->dwFileVersionMS) << L"."
+            << HIWORD(ffi->dwFileVersionLS) << L"." << LOWORD(ffi->dwFileVersionLS);
+        return oss.str();
+    }
+    return L"";
+}
+
+static std::mutex g_driver_tag_mtx;
+static bool g_driver_cache_ready = false;
+static std::vector<KernelDriverInfo> g_loaded_drivers;
+static std::unordered_map<std::string, KernelDriverInfo> g_tag_to_driver_cache;
+
+static void EnsureLoadedDriversEnumerated() {
+    if (g_driver_cache_ready) return;
+    g_driver_cache_ready = true;
+    std::vector<LPVOID> addrs(1024);
+    DWORD needed = 0;
+    if (!EnumDeviceDrivers(addrs.data(), static_cast<DWORD>(addrs.size() * sizeof(LPVOID)), &needed)) return;
+    if (needed > addrs.size() * sizeof(LPVOID)) {
+        addrs.resize(needed / sizeof(LPVOID) + 32);
+        if (!EnumDeviceDrivers(addrs.data(), static_cast<DWORD>(addrs.size() * sizeof(LPVOID)), &needed)) return;
+    }
+    size_t count = needed / sizeof(LPVOID);
+    g_loaded_drivers.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        wchar_t baseName[MAX_PATH] = {}, filePath[MAX_PATH * 2] = {};
+        if (!GetDeviceDriverBaseNameW(addrs[i], baseName, MAX_PATH)) continue;
+        GetDeviceDriverFileNameW(addrs[i], filePath, MAX_PATH * 2);
+        KernelDriverInfo di{};
+        di.name = baseName;
+        di.full_path = NormalizeKernelDriverPath(filePath);
+        std::wstring lo = di.name;
+        for (auto& ch : lo) ch = static_cast<wchar_t>(towlower(ch));
+        di.is_microsoft_core = (lo == L"ntoskrnl.exe" || lo == L"hal.dll" || lo == L"win32kfull.sys" || lo == L"win32kbase.sys");
+        g_loaded_drivers.push_back(std::move(di));
+    }
+    // Sort so non-core / third-party drivers are checked BEFORE ntoskrnl.exe
+    std::stable_sort(g_loaded_drivers.begin(), g_loaded_drivers.end(),
+        [](const KernelDriverInfo& a, const KernelDriverInfo& b) {
+            return (!a.is_microsoft_core && b.is_microsoft_core);
+        });
+}
+
+// Fast PE section tag scanner: resolves a batch of active 4-byte Pool Tags to exact loaded .sys drivers
+static void ResolvePoolTagsToDrivers(std::vector<PoolTagEntry>& tags) {
+    if (tags.empty()) return;
+    std::lock_guard<std::mutex> lk(g_driver_tag_mtx);
+    EnsureLoadedDriversEnumerated();
+
+    // Known canonical tag -> driver filename map for instant O(1) attribution of core Windows/GPU drivers
+    static const std::unordered_map<std::string, const wchar_t*> kKnownDrivers = {
+        {"Ntff", L"ntfs.sys"}, {"Ntfx", L"ntfs.sys"}, {"NtFs", L"ntfs.sys"}, {"NtFU", L"ntfs.sys"}, {"Ntfc", L"ntfs.sys"},
+        {"FMfn", L"fltmgr.sys"}, {"FMsl", L"fltmgr.sys"}, {"FMsc", L"fltmgr.sys"},
+        {"DxgK", L"dxgkrnl.sys"}, {"dxgk", L"dxgkrnl.sys"},
+        {"NVRM", L"nvlddmkm.sys"},
+        {"AfdE", L"afd.sys"}, {"AfdC", L"afd.sys"},
+        {"Ndis", L"ndis.sys"}, {"TcpE", L"tcpip.sys"}, {"Wfp ", L"netio.sys"},
+        {"File", L"ntoskrnl.exe"}, {"MmSt", L"ntoskrnl.exe"}, {"MmCa", L"ntoskrnl.exe"},
+        {"MmCi", L"ntoskrnl.exe"}, {"MmRe", L"ntoskrnl.exe"}, {"CcSc", L"ntoskrnl.exe"},
+        {"CcMb", L"ntoskrnl.exe"}, {"CM25", L"ntoskrnl.exe"}, {"CM31", L"ntoskrnl.exe"},
+        {"Toke", L"ntoskrnl.exe"}, {"Thre", L"ntoskrnl.exe"}, {"Proc", L"ntoskrnl.exe"},
+        {"Even", L"ntoskrnl.exe"}, {"Sect", L"ntoskrnl.exe"}, {"EtwB", L"ntoskrnl.exe"},
+        {"ConT", L"condrv.sys"}, {"IoFE", L"ntoskrnl.exe"}, {"Pool", L"ntoskrnl.exe"},
+    };
+
+    // Build fast lookup map of loaded drivers by lowercase filename
+    std::unordered_map<std::string, size_t> drvByLower;
+    for (size_t i = 0; i < g_loaded_drivers.size(); ++i) {
+        std::string lo;
+        lo.reserve(g_loaded_drivers[i].name.size());
+        for (wchar_t ch : g_loaded_drivers[i].name) lo.push_back(static_cast<char>(towlower(ch)));
+        drvByLower[lo] = i;
+    }
+
+    // Collect unresolved tags that need PE .rdata/.text binary scanning
+    std::unordered_map<uint32_t, std::string> unresolved;
+    for (auto& pt : tags) {
+        if (pt.tag.size() != 4) continue;
+        std::string raw(4, ' ');
+        for (int k = 0; k < 4; ++k) raw[k] = static_cast<char>(pt.tag[k] & 0xFF);
+
+        auto cit = g_tag_to_driver_cache.find(raw);
+        if (cit != g_tag_to_driver_cache.end()) {
+            pt.driver_name    = cit->second.name;
+            pt.driver_path    = cit->second.full_path;
+            pt.driver_version = cit->second.version;
+            continue;
+        }
+        auto kit = kKnownDrivers.find(raw);
+        if (kit != kKnownDrivers.end()) {
+            std::string lo;
+            for (const wchar_t* q = kit->second; *q; ++q) lo.push_back(static_cast<char>(towlower(*q)));
+            auto dit = drvByLower.find(lo);
+            if (dit != drvByLower.end()) {
+                auto& drv = g_loaded_drivers[dit->second];
+                if (drv.version.empty() && !drv.full_path.empty()) drv.version = QueryPeFileVersion(drv.full_path);
+                g_tag_to_driver_cache[raw] = drv;
+                pt.driver_name    = drv.name;
+                pt.driver_path    = drv.full_path;
+                pt.driver_version = drv.version;
+                continue;
+            }
+        }
+        uint32_t tagU32 = 0;
+        std::memcpy(&tagU32, raw.data(), 4);
+        unresolved[tagU32] = raw;
+    }
+
+    // Scan PE .text/.rdata/PAGE sections of loaded .sys drivers for unresolved tags (bounded safely for speed)
+    if (!unresolved.empty()) {
+        size_t scannedDrivers = 0;
+        for (auto& drv : g_loaded_drivers) {
+            if (unresolved.empty() || scannedDrivers >= 120) break;
+            if (drv.full_path.empty()) continue;
+            // Only scan .sys drivers (skip huge non-driver modules)
+            if (drv.name.size() < 4) continue;
+            std::wstring ext = drv.name.substr(drv.name.size() - 4);
+            for (auto& ch : ext) ch = static_cast<wchar_t>(towlower(ch));
+            if (ext != L".sys" && !drv.is_microsoft_core) continue;
+
+            HANDLE hf = CreateFileW(drv.full_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf == INVALID_HANDLE_VALUE) continue;
+            LARGE_INTEGER fsz{};
+            if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 512 || fsz.QuadPart > 16LL * 1024LL * 1024LL) {
+                CloseHandle(hf);
+                continue;
+            }
+            scannedDrivers++;
+            std::vector<uint8_t> img(static_cast<size_t>(fsz.QuadPart));
+            DWORD rd = 0;
+            BOOL ok = ReadFile(hf, img.data(), static_cast<DWORD>(img.size()), &rd, nullptr);
+            CloseHandle(hf);
+            if (!ok || rd < sizeof(IMAGE_DOS_HEADER)) continue;
+
+            auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(img.data());
+            if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
+                static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > rd) continue;
+            auto* ntH = reinterpret_cast<const IMAGE_NT_HEADERS64*>(img.data() + dos->e_lfanew);
+            if (ntH->Signature != IMAGE_NT_SIGNATURE) continue;
+            WORD nSec = ntH->FileHeader.NumberOfSections;
+            size_t secOff = static_cast<size_t>(dos->e_lfanew) + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + ntH->FileHeader.SizeOfOptionalHeader;
+            if (secOff + nSec * sizeof(IMAGE_SECTION_HEADER) > rd) continue;
+            auto* secs = reinterpret_cast<const IMAGE_SECTION_HEADER*>(img.data() + secOff);
+
+            for (WORD s = 0; s < nSec && !unresolved.empty(); ++s) {
+                if (secs[s].SizeOfRawData < 4 || secs[s].PointerToRawData + secs[s].SizeOfRawData > rd) continue;
+                // Scan code & read-only data sections (.text, .rdata, PAGE, INIT)
+                if (!(secs[s].Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ))) continue;
+                const uint8_t* pBeg = img.data() + secs[s].PointerToRawData;
+                size_t len = secs[s].SizeOfRawData;
+                for (size_t off = 0; off + 4 <= len; ++off) {
+                    uint32_t v = 0;
+                    std::memcpy(&v, pBeg + off, 4);
+                    auto uit = unresolved.find(v);
+                    if (uit != unresolved.end()) {
+                        if (drv.version.empty()) drv.version = QueryPeFileVersion(drv.full_path);
+                        g_tag_to_driver_cache[uit->second] = drv;
+                        unresolved.erase(uit);
+                        if (unresolved.empty()) break;
+                    }
+                }
+            }
+        }
+        // Apply newly resolved drivers to PoolTagEntry list
+        for (auto& pt : tags) {
+            if (!pt.driver_name.empty() || pt.tag.size() != 4) continue;
+            std::string raw(4, ' ');
+            for (int k = 0; k < 4; ++k) raw[k] = static_cast<char>(pt.tag[k] & 0xFF);
+            auto cit = g_tag_to_driver_cache.find(raw);
+            if (cit != g_tag_to_driver_cache.end()) {
+                pt.driver_name    = cit->second.name;
+                pt.driver_path    = cit->second.full_path;
+                pt.driver_version = cit->second.version;
+            }
+        }
+    }
+}
+
+static bool IsCriticalWindowsService(const std::wstring& svcName) {
+    std::wstring lo = svcName;
+    for (auto& ch : lo) ch = static_cast<wchar_t>(towlower(ch));
+    static const std::unordered_set<std::wstring> kCritical = {
+        L"rpcss", L"dcomlaunch", L"lsm", L"wininit", L"samss", L"brokerinfrastructure",
+        L"power", L"plugplay", L"systemeventsbroker", L"staterepository", L"rpceptmapper",
+        L"gpsvc", L"profsvc", L"mpssvc", L"bfe", L"eventlog", L"cryptsvc", L"trustedinstaller"
+    };
+    return kCritical.count(lo) > 0;
+}
+
+static std::unordered_map<DWORD, std::vector<std::wstring>> BuildPidToServicesMap() {
+    std::unordered_map<DWORD, std::vector<std::wstring>> out;
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+    if (!scm) return out;
+    DWORD bytesNeeded = 0, servicesReturned = 0, resumeHandle = 0;
+    EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE,
+                          nullptr, 0, &bytesNeeded, &servicesReturned, &resumeHandle, nullptr);
+    if (bytesNeeded > 0 && bytesNeeded < 16U * 1024U * 1024U) {
+        std::vector<uint8_t> buf(bytesNeeded + 4096);
+        if (EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE,
+                                  buf.data(), static_cast<DWORD>(buf.size()),
+                                  &bytesNeeded, &servicesReturned, &resumeHandle, nullptr)) {
+            auto* arr = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(buf.data());
+            for (DWORD i = 0; i < servicesReturned; ++i) {
+                DWORD spid = arr[i].ServiceStatusProcess.dwProcessId;
+                if (spid > 4 && arr[i].lpServiceName) {
+                    out[spid].emplace_back(arr[i].lpServiceName);
+                }
+            }
+        }
+    }
+    CloseServiceHandle(scm);
+    return out;
+}
+
+static std::mutex g_comp_gov_mtx;
+static uint64_t g_comp_prev_data_in   = 0;
+static uint64_t g_comp_last_trim_ms   = 0;
+static uint64_t g_comp_backoff_until  = 0;
+
+} // namespace
+
 KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs, size_t max_tags) {
     KernelLeakSnapshot snap{};
     MemoryStats ms = QueryMemoryStats();
@@ -2472,6 +2768,13 @@ KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs, size_t max_tags) {
                   return a.nonpaged_pool > b.nonpaged_pool;
               });
     if (snap.top_handle_procs.size() > max_procs) snap.top_handle_procs.resize(max_procs);
+    {
+        auto pidSvcs = BuildPidToServicesMap();
+        for (auto& he : snap.top_handle_procs) {
+            auto sit = pidSvcs.find(he.pid);
+            if (sit != pidSvcs.end()) he.hosted_services = sit->second;
+        }
+    }
 
     // 2. Query Ring-0 SystemPoolTagInformation (0x16)
     auto& nt = GetNtApi();
@@ -2511,9 +2814,409 @@ KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs, size_t max_tags) {
                           return (a.nonpaged_bytes + a.paged_bytes) > (b.nonpaged_bytes + b.paged_bytes);
                       });
             if (snap.top_pool_tags.size() > max_tags) snap.top_pool_tags.resize(max_tags);
+            ResolvePoolTagsToDrivers(snap.top_pool_tags);
         }
     }
     return snap;
+}
+
+// ============================================================================
+// Apex #1: Per-Process Handle-Type Breakdown & Safe Orphan-Handle Closer
+// ============================================================================
+ProcessHandleBreakdown QueryProcessHandleBreakdown(DWORD pid, size_t max_closable) {
+    ProcessHandleBreakdown out{};
+    out.pid = pid;
+    if (pid <= 4) return out;
+    auto& nt = GetNtApi();
+    if (!nt.NtQuerySystemInformation || !nt.NtQueryObject) return out;
+
+    ScopedThreadAuthority auth;
+    HANDLE hTarget = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hTarget) hTarget = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hTarget) {
+        wchar_t pathBuf[MAX_PATH * 2] = {};
+        DWORD sz = MAX_PATH * 2;
+        if (QueryFullProcessImageNameW(hTarget, 0, pathBuf, &sz)) {
+            out.process_name = ExtractFileNameFromPath(pathBuf);
+        }
+    }
+
+    // Query SystemExtendedHandleInformation (0x40)
+    ULONG bufSz = 4 * 1024 * 1024;
+    std::vector<uint8_t> buf(bufSz);
+    ULONG retLen = 0;
+    NTSTATUS_T st = SMM_STATUS_SUCCESS;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        st = nt.NtQuerySystemInformation(SystemExtendedHandleInformation, buf.data(), static_cast<ULONG>(buf.size()), &retLen);
+        if (st == static_cast<NTSTATUS_T>(0xC0000004L)) { // STATUS_INFO_LENGTH_MISMATCH
+            size_t nextSz = std::max<size_t>(buf.size() * 2, static_cast<size_t>(retLen) + 512 * 1024);
+            if (nextSz > 64ULL * 1024ULL * 1024ULL) break;
+            buf.resize(nextSz);
+        } else {
+            break;
+        }
+    }
+    if (st != SMM_STATUS_SUCCESS || buf.size() < offsetof(SMM_SYSTEM_HANDLE_INFORMATION_EX, Handles)) {
+        if (hTarget) CloseHandle(hTarget);
+        return out;
+    }
+
+    auto* hInfo = reinterpret_cast<const SMM_SYSTEM_HANDLE_INFORMATION_EX*>(buf.data());
+    ULONG_PTR maxFit = (buf.size() - offsetof(SMM_SYSTEM_HANDLE_INFORMATION_EX, Handles)) / sizeof(SMM_SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX);
+    ULONG_PTR totalSysHandles = std::min(hInfo->NumberOfHandles, maxFit);
+
+    static const std::unordered_set<std::wstring> kSafeClosableTypes = {
+        L"Event", L"Mutant", L"Semaphore", L"Timer", L"File", L"Key", L"Section", L"ALPC Port", L"IoCompletion"
+    };
+    bool procProtected = IsProtectedSystemProcess(pid) || (pid == GetCurrentProcessId());
+
+    std::unordered_map<USHORT, std::wstring> typeIdxCache;
+    std::unordered_map<std::wstring, uint32_t> typeCounts;
+    std::vector<uint8_t> objTypeBuf(1024);
+
+    for (ULONG_PTR i = 0; i < totalSysHandles; ++i) {
+        const auto& e = hInfo->Handles[i];
+        if (static_cast<DWORD>(e.UniqueProcessId) != pid) continue;
+        out.total_handles++;
+
+        std::wstring typeName;
+        auto tit = typeIdxCache.find(e.ObjectTypeIndex);
+        if (tit != typeIdxCache.end()) {
+            typeName = tit->second;
+        } else {
+            typeName = L"Type#" + std::to_wstring(e.ObjectTypeIndex);
+            if (hTarget) {
+                HANDLE hDup = nullptr;
+                if (DuplicateHandle(hTarget, reinterpret_cast<HANDLE>(e.HandleValue),
+                                    GetCurrentProcess(), &hDup, 0, FALSE, 0) && hDup) {
+                    ULONG oRet = 0;
+                    if (nt.NtQueryObject(hDup, ObjectTypeInformationClass, objTypeBuf.data(),
+                                         static_cast<ULONG>(objTypeBuf.size()), &oRet) == SMM_STATUS_SUCCESS) {
+                        auto* oti = reinterpret_cast<const SMM_OBJECT_TYPE_INFORMATION*>(objTypeBuf.data());
+                        if (oti->TypeName.Buffer && oti->TypeName.Length > 0 && oti->TypeName.Length < 256) {
+                            typeName.assign(oti->TypeName.Buffer, oti->TypeName.Length / sizeof(wchar_t));
+                        }
+                    }
+                    CloseHandle(hDup);
+                }
+            }
+            typeIdxCache[e.ObjectTypeIndex] = typeName;
+        }
+
+        typeCounts[typeName]++;
+
+        bool isInherited = (e.HandleAttributes & 0x01U) != 0;
+        bool isProtectedFromClose = (e.HandleAttributes & 0x02U) != 0;
+        bool safeType = kSafeClosableTypes.count(typeName) > 0;
+        bool canClose = (!procProtected && !isInherited && !isProtectedFromClose && safeType);
+        if (canClose) {
+            out.closable_count++;
+            if (out.closable_samples.size() < max_closable) {
+                OrphanHandleItem item{};
+                item.handle_value   = reinterpret_cast<HANDLE>(e.HandleValue);
+                item.type_name      = typeName;
+                item.granted_access = e.GrantedAccess;
+                item.attributes     = e.HandleAttributes;
+                item.safe_to_close  = true;
+                out.closable_samples.push_back(std::move(item));
+            }
+        }
+    }
+
+    if (hTarget) CloseHandle(hTarget);
+    out.by_type.reserve(typeCounts.size());
+    for (const auto& kv : typeCounts) {
+        out.by_type.push_back({ kv.first, kv.second });
+    }
+    std::sort(out.by_type.begin(), out.by_type.end(),
+              [](const HandleTypeCount& a, const HandleTypeCount& b) {
+                  if (a.count != b.count) return a.count > b.count;
+                  return a.type_name < b.type_name;
+              });
+    LogEvent(LogLevel::INFO, L"LEAK_HUNTER",
+             L"HandleBreakdown PID=" + std::to_wstring(pid) + L" (" + out.process_name +
+             L") Total=" + std::to_wstring(out.total_handles) +
+             L" Types=" + std::to_wstring(out.by_type.size()) +
+             L" SafeClosable=" + std::to_wstring(out.closable_count));
+    return out;
+}
+
+uint32_t CloseProcessOrphanHandles(DWORD pid, const std::vector<HANDLE>& handles_to_close) {
+    if (pid <= 4 || handles_to_close.empty()) return 0;
+    if (IsProtectedSystemProcess(pid) || pid == GetCurrentProcessId()) {
+        LogEvent(LogLevel::WARN, L"LEAK_HUNTER", L"Blocked CloseProcessOrphanHandles on protected/self PID=" + std::to_wstring(pid));
+        return 0;
+    }
+    ScopedThreadAuthority auth;
+    HANDLE hTarget = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
+    if (!hTarget) return 0;
+    uint32_t closed = 0;
+    for (HANDLE hVal : handles_to_close) {
+        if (!hVal || hVal == INVALID_HANDLE_VALUE) continue;
+        if (DuplicateHandle(hTarget, hVal, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE)) {
+            closed++;
+        }
+    }
+    CloseHandle(hTarget);
+    LogEvent(LogLevel::INFO, L"LEAK_HUNTER",
+             L"CloseProcessOrphanHandles PID=" + std::to_wstring(pid) +
+             L" Closed=" + std::to_wstring(closed) + L"/" + std::to_wstring(handles_to_close.size()));
+    return closed;
+}
+
+// ============================================================================
+// Apex #4: Windows Service-Aware Restart for svchost.exe Hosts
+// ============================================================================
+std::vector<std::wstring> QueryServicesForPid(DWORD pid) {
+    auto m = BuildPidToServicesMap();
+    auto it = m.find(pid);
+    return (it != m.end()) ? it->second : std::vector<std::wstring>{};
+}
+
+bool RestartWindowsServiceByName(const std::wstring& service_name, std::wstring* detail_out) {
+    if (service_name.empty()) {
+        if (detail_out) *detail_out = L"Empty service name.";
+        return false;
+    }
+    if (IsCriticalWindowsService(service_name)) {
+        std::wstring msg = L"Blocked restart of critical OS service: " + service_name;
+        LogEvent(LogLevel::WARN, L"SVC_RESTART", msg);
+        if (detail_out) *detail_out = msg;
+        return false;
+    }
+    ScopedThreadAuthority auth;
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        if (detail_out) *detail_out = L"OpenSCManagerW failed (GLE=" + std::to_wstring(GetLastError()) + L").";
+        return false;
+    }
+    SC_HANDLE hSvc = OpenServiceW(scm, service_name.c_str(), SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS);
+    if (!hSvc) {
+        DWORD gle = GetLastError();
+        CloseServiceHandle(scm);
+        if (detail_out) *detail_out = L"OpenServiceW(" + service_name + L") failed (GLE=" + std::to_wstring(gle) + L").";
+        return false;
+    }
+
+    SERVICE_STATUS_PROCESS ssp{};
+    DWORD needed = 0;
+    if (QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) {
+        if (ssp.dwCurrentState != SERVICE_STOPPED) {
+            SERVICE_STATUS ss{};
+            if (!ControlService(hSvc, SERVICE_CONTROL_STOP, &ss)) {
+                DWORD gle = GetLastError();
+                if (gle != ERROR_SERVICE_NOT_ACTIVE) {
+                    CloseServiceHandle(hSvc);
+                    CloseServiceHandle(scm);
+                    if (detail_out) *detail_out = L"ControlService(STOP) failed for " + service_name + L" (GLE=" + std::to_wstring(gle) + L").";
+                    return false;
+                }
+            }
+            uint64_t t0 = GetTickCount64();
+            while (GetTickCount64() - t0 < 8000ULL) {
+                if (!QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) break;
+                if (ssp.dwCurrentState == SERVICE_STOPPED) break;
+                Sleep(150);
+            }
+        }
+    }
+
+    BOOL started = StartServiceW(hSvc, 0, nullptr);
+    DWORD startGle = started ? 0 : GetLastError();
+    bool running = false;
+    if (started || startGle == ERROR_SERVICE_ALREADY_RUNNING) {
+        uint64_t t1 = GetTickCount64();
+        while (GetTickCount64() - t1 < 8000ULL) {
+            if (!QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) break;
+            if (ssp.dwCurrentState == SERVICE_RUNNING) { running = true; break; }
+            Sleep(150);
+        }
+    }
+    CloseServiceHandle(hSvc);
+    CloseServiceHandle(scm);
+
+    if (running) {
+        std::wstring msg = L"Service '" + service_name + L"' restarted cleanly (New PID=" + std::to_wstring(ssp.dwProcessId) + L").";
+        LogEvent(LogLevel::INFO, L"SVC_RESTART", msg);
+        if (detail_out) *detail_out = msg;
+        return true;
+    }
+    std::wstring msg = L"Failed to restart service '" + service_name + L"' (GLE=" + std::to_wstring(startGle) + L").";
+    LogEvent(LogLevel::WARN, L"SVC_RESTART", msg);
+    if (detail_out) *detail_out = msg;
+    return false;
+}
+
+// ============================================================================
+// Apex #3: Intelligent Game / Workload Profiles
+// ============================================================================
+WorkloadProfileState EvaluateWorkloadProfile(const std::vector<ProcessItem>& procs,
+                                             uint32_t base_mask,
+                                             bool base_force_ring0,
+                                             int base_interval_sec,
+                                             const std::wstring& game_list,
+                                             const std::wstring& recorder_list) {
+    WorkloadProfileState st{};
+    st.active_profile         = WorkloadProfile::Standard;
+    st.profile_label          = L"Standard";
+    st.effective_mask         = base_mask;
+    st.effective_force_ring0  = base_force_ring0;
+    st.pause_periodic_clean   = false;
+    st.effective_interval_sec = base_interval_sec;
+
+    auto parseTokens = [](const std::wstring& list) {
+        std::unordered_set<std::wstring> set;
+        std::wstring cur;
+        for (wchar_t ch : list) {
+            if (ch == L';' || ch == L',' || ch == L'|') {
+                if (!cur.empty()) { set.insert(cur); cur.clear(); }
+            } else if (!iswspace(ch)) {
+                cur.push_back(static_cast<wchar_t>(towlower(ch)));
+            }
+        }
+        if (!cur.empty()) set.insert(cur);
+        return set;
+    };
+
+    auto games = parseTokens(game_list);
+    auto recs  = parseTokens(recorder_list);
+
+    std::wstring matchedGame, matchedRec;
+    for (const auto& pr : procs) {
+        std::wstring lo = pr.name;
+        for (auto& ch : lo) ch = static_cast<wchar_t>(towlower(ch));
+        if (matchedGame.empty() && games.count(lo) > 0) matchedGame = pr.name;
+        if (matchedRec.empty()  && recs.count(lo) > 0)  matchedRec  = pr.name;
+        if (!matchedGame.empty() && !matchedRec.empty()) break;
+    }
+
+    if (!matchedGame.empty() && !matchedRec.empty()) {
+        st.active_profile         = WorkloadProfile::GamingAndRecording;
+        st.profile_label          = L"Gaming+Rec";
+        st.matched_trigger        = matchedGame + L" + " + matchedRec;
+        st.effective_mask         = REDUCT_MASK_GAMING;
+        st.effective_force_ring0  = true; // Re-Warm Shield protects excluded game & recorder
+        st.pause_periodic_clean   = true; // Prevents 10s periodic cleans ballooning ModPF to 3 GB mid-session
+        st.effective_interval_sec = std::max(base_interval_sec, 600);
+    } else if (!matchedGame.empty()) {
+        st.active_profile         = WorkloadProfile::Gaming;
+        st.profile_label          = L"Gaming";
+        st.matched_trigger        = matchedGame;
+        st.effective_mask         = REDUCT_MASK_GAMING;
+        st.effective_force_ring0  = true;
+        st.pause_periodic_clean   = true;
+        st.effective_interval_sec = std::max(base_interval_sec, 600);
+    } else if (!matchedRec.empty()) {
+        st.active_profile         = WorkloadProfile::Recording;
+        st.profile_label          = L"Recording";
+        st.matched_trigger        = matchedRec;
+        st.effective_mask         = REDUCT_MASK_GAMING;
+        st.effective_force_ring0  = true;
+        st.pause_periodic_clean   = false;
+        st.effective_interval_sec = std::max(base_interval_sec, 180);
+    }
+    return st;
+}
+
+// ============================================================================
+// Apex #5: Memory Compression Store Auto-Governor
+// ============================================================================
+CompressionStoreTelemetry QueryCompressionStoreTelemetry(uint32_t ws_threshold_mb, double ratio_degrade_pct) {
+    CompressionStoreTelemetry t{};
+    auto& nt = GetNtApi();
+    if (!nt.NtQuerySystemInformation) {
+        t.reason = L"NtQuerySystemInformation unavailable";
+        return t;
+    }
+    SMM_SM_STORE_COMPRESSION_INFO_V2 info2{};
+    info2.VersionAndSpare = 4;
+    SMM_SYSTEM_STORE_INFORMATION qsi{ 1, MemCompressionInfoRequest, &info2, sizeof(info2) };
+    ULONG retLen = 0;
+    NTSTATUS_T st = nt.NtQuerySystemInformation(SystemStoreInformation, &qsi, sizeof(qsi), &retLen);
+    if (st != SMM_STATUS_SUCCESS) {
+        t.reason = L"MemCompression store disabled/unavailable (NTSTATUS=" + FormatHexStatus(st) + L")";
+        return t;
+    }
+
+    t.available        = true;
+    t.comp_pid         = info2.CompressionPid;
+    t.ws_bytes         = static_cast<uint64_t>(info2.WorkingSetSize);
+    t.data_in_bytes    = static_cast<uint64_t>(info2.TotalDataCompressed);
+    t.compressed_bytes = static_cast<uint64_t>(info2.TotalCompressedSize);
+    t.ratio_pct        = (t.data_in_bytes > 0)
+                             ? (100.0 * static_cast<double>(t.compressed_bytes) / static_cast<double>(t.data_in_bytes))
+                             : 0.0;
+
+    uint64_t nowMs = GetTickCount64();
+    std::lock_guard<std::mutex> lk(g_comp_gov_mtx);
+    if (g_comp_prev_data_in > 0) {
+        t.data_in_delta_bytes = static_cast<int64_t>(t.data_in_bytes) - static_cast<int64_t>(g_comp_prev_data_in);
+    }
+    g_comp_prev_data_in = t.data_in_bytes;
+    t.in_backoff = (nowMs < g_comp_backoff_until);
+
+    uint64_t wsLimitBytes = static_cast<uint64_t>(ws_threshold_mb) * 1024ULL * 1024ULL;
+    bool wsHigh = (t.ws_bytes >= wsLimitBytes);
+    bool ratioBad = (t.data_in_bytes >= 256ULL * 1024ULL * 1024ULL && t.ratio_pct >= ratio_degrade_pct);
+    bool cooldownOk = (g_comp_last_trim_ms == 0 || (nowMs - g_comp_last_trim_ms) >= 45000ULL);
+
+    if (t.in_backoff) {
+        t.should_trim = false;
+        t.reason = L"Anti-reinflation backoff active";
+    } else if (!cooldownOk) {
+        t.should_trim = false;
+        t.reason = L"Governor cooldown active";
+    } else if (wsHigh) {
+        t.should_trim = true;
+        t.reason = L"MemCompression WS (" + FormatBytes(static_cast<int64_t>(t.ws_bytes)) +
+                   L") >= " + std::to_wstring(ws_threshold_mb) + L" MB";
+    } else if (ratioBad) {
+        t.should_trim = true;
+        t.reason = L"Compression ratio degraded (" + FormatPercent(t.ratio_pct, 1) +
+                   L" >= " + FormatPercent(ratio_degrade_pct, 1) + L")";
+    } else {
+        t.should_trim = false;
+        t.reason = L"Healthy (WS=" + FormatBytes(static_cast<int64_t>(t.ws_bytes)) +
+                   L", Ratio=" + FormatPercent(t.ratio_pct, 1) + L")";
+    }
+    return t;
+}
+
+bool RunCompressionGovernorTick(uint32_t ws_threshold_mb, double ratio_degrade_pct,
+                                int64_t* freed_out, CompressionStoreTelemetry* telem_out) {
+    if (freed_out) *freed_out = 0;
+    auto telem = QueryCompressionStoreTelemetry(ws_threshold_mb, ratio_degrade_pct);
+    if (telem_out) *telem_out = telem;
+    if (!telem.available || !telem.should_trim) return false;
+
+    uint64_t wsBefore = telem.ws_bytes;
+    int passes = 0;
+    SIZE_T pages = 0;
+    DWORD compPid = 0;
+    NTSTATUS_T st = SMM_STATUS_SUCCESS;
+    ScopedThreadAuthority auth;
+    bool trimmed = TrimCompressionStoreQuick(L"COMP_GOV", 1, 150.0, passes, pages, compPid, st);
+
+    auto after = QueryCompressionStoreTelemetry(ws_threshold_mb, ratio_degrade_pct);
+    int64_t delta = static_cast<int64_t>(wsBefore) - static_cast<int64_t>(after.ws_bytes);
+    if (freed_out) *freed_out = delta;
+    if (telem_out) *telem_out = after;
+
+    uint64_t nowMs = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(g_comp_gov_mtx);
+        g_comp_last_trim_ms = nowMs;
+        if (delta <= 0) {
+            // Re-inflation detected: back off for 120s to avoid negative-freed thrash cycles
+            g_comp_backoff_until = nowMs + 120000ULL;
+            LogEvent(LogLevel::INFO, L"COMP_GOV",
+                     L"Negative/zero freed (" + FormatBytes(delta) + L") -> activating 120s anti-reinflation backoff.");
+        } else {
+            LogEvent(LogLevel::INFO, L"COMP_GOV",
+                     L"Governor trimmed MemCompression (" + telem.reason + L") -> Freed=" + FormatBytes(delta));
+        }
+    }
+    return trimmed;
 }
 
 } // namespace smm

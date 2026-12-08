@@ -49,6 +49,12 @@ struct AppConfig {
     bool     force_ring0_ws           = false;
     bool     leak_watchdog_enabled    = false;
     uint32_t leak_handle_threshold    = 10000;
+    bool     workload_profiles_enabled = true;
+    std::wstring game_profile_procs     = L"GenshinImpact.exe;Client-Win64-Shipping.exe;Cyberpunk2077.exe;witcher3.exe;cs2.exe";
+    std::wstring recorder_profile_procs = L"InstantReplay.exe;ffmpeg.exe;obs64.exe;WindowsInstantReplay.exe";
+    bool     comp_governor_enabled    = true;
+    uint32_t comp_governor_ws_mb      = 512;
+    int      comp_governor_ratio_pct  = 55;
 
     int      log_level                = 0; // 0=TRACE, 1=INFO, 2=WARN
     int      refresh_interval_ms      = 1000;

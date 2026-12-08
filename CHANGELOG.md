@@ -1,3 +1,13 @@
+## [v9.2.0] — 2026-12-08 (Apex Toolkit Edition)
+### Added
+- **Per-Process Handle-Type Breakdown & Safe Orphan-Handle Closer (#22):** Extended Tab 7 (Leak Hunter) with `SystemExtendedHandleInformation (0x40)` + `NtQueryObject(ObjectTypeInformation)` to display exact per-process handle type counts (`File`, `Event`, `Section`, `Key`, `ALPC Port`, etc.), plus an opt-in surgical closer (`DUPLICATE_CLOSE_SOURCE`) for non-critical, non-inherited handles with strict protected-OS and critical-handle guards (`Inspect Handles` & `Close Stale Hnd` buttons).
+- **Kernel Pool Tag -> Exact `.sys` Driver Attribution (#23):** Paired Ring-0 `SystemPoolTagInformation (0x16)` with `EnumDeviceDrivers`, cached PE `.rdata`/`.text` tag scanning, and `GetFileVersionInfoW` so leaking third-party and OS kernel drivers are named directly alongside their `.sys` file path and version in the Leak Hunter Pool Tags table.
+- **Intelligent Game & Workload Profiles (#24):** Automatically detects active games (`GenshinImpact.exe`, `Client-Win64-Shipping.exe`, `Cyberpunk2077.exe`, `witcher3.exe`, `cs2.exe`) and recorders (`InstantReplay.exe`, `ffmpeg.exe`, `obs64.exe`, `WindowsInstantReplay.exe`) to switch cleaning masks, enable `ForceRing0WS` + Re-Warm Shield, and pause periodic auto-cleans mid-session so Modified Page Lists never balloon to 3 GB during gameplay. Configurable in Settings and displayed live in the status bar.
+- **Windows Service-Aware Restart in Leak Hunter (#25):** Maps active Windows services hosted inside `svchost.exe` via `EnumServicesStatusExW` (`SC_ENUM_PROCESS_INFO`) and provides a safe `Restart Service` button (`ControlService` / `StartServiceW`) with a critical OS service blocklist (`RpcSs`, `DcomLaunch`, `LSM`, etc.).
+- **Memory Compression Store Auto-Governor (#26):** Monitors `MemCompression` (`MemCompressionInfoRequest V2`) Working Set, `DataIn` growth, and compression ratio; triggers targeted `SystemStoreTrimRequest` only when WS > 512 MB or compression ratio degrades, with automatic 120s anti-reinflation backoff to prevent negative-freed thrash cycles.
+
+---
+
 ## [9.0.0] - 2026-12-08
 
 ### Fixed
