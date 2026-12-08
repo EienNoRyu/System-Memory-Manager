@@ -356,8 +356,7 @@ int ParallelTrimProcesses(std::vector<PidEntry>& entries, int& failed_out) {
         threads[t] = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
             try {
                 auto* c = static_cast<WorkCtx*>(p);
-                BOOL bgMode = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-                if (!bgMode) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 ScopedThreadAuthority auth;
                 const DWORD access = c->traceMetrics
                     ? (PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION)
@@ -388,7 +387,7 @@ int ParallelTrimProcesses(std::vector<PidEntry>& entries, int& failed_out) {
                     if (ok) c->trimmed->fetch_add(1, std::memory_order_relaxed);
                     else    c->failed->fetch_add(1, std::memory_order_relaxed);
                 }
-                if (bgMode) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+
             } catch (...) {}
             return 0;
         }, &ctx, 0, nullptr);
@@ -1415,8 +1414,7 @@ static void FlushMountedVolumesParallel(int& flushed_out, int& attempted_out) {
         volThreads.emplace_back([&, vf]() {
             try {
                 if (g_cleaner_shutdown.load(std::memory_order_relaxed)) return;
-                BOOL bgMode = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-                if (!bgMode) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 bool ok = false;
                 bool preferAdmin = (vf.second == L"FAT32" || vf.second == L"exFAT" || vf.second == L"FAT");
                 if (preferAdmin) {
@@ -1430,7 +1428,7 @@ static void FlushMountedVolumesParallel(int& flushed_out, int& attempted_out) {
                         ok = tryFlushWithFlags(vf.first, vf.second, L"ADMIN", GENERIC_WRITE, FILE_FLAG_BACKUP_SEMANTICS);
                     }
                 }
-                if (bgMode) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+
                 if (ok) parFlushed.fetch_add(1, std::memory_order_relaxed);
             } catch (...) {}
         });
@@ -1923,8 +1921,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                         bg_rerun.store(false);
                         if (g_cleaner_shutdown.load(std::memory_order_relaxed)) break;
                         auto tBg0 = std::chrono::steady_clock::now();
-                        BOOL bgIoMode = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-                        if (!bgIoMode) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
 
                         // Anti-Thrash Cooldown Guard (#12): prevent disk-flush storms when user hammers Quick Clean rapidly
                         uint64_t nowMs = GetTickCount64();
@@ -1936,64 +1933,8 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                             LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"Anti-Thrash cooldown active (<3s since last disk flush) — skipped redundant Registry/VolFlush/Modified storm.");
                         }
 
-                        // v9.1.0 FULL-PARALLEL BG_DRAIN: launch CombinePhysicalMemory + RegistryReconciliation +
-                        // VolFlush + ModifiedPageList CONCURRENTLY instead of waiting 6s serially before ModifiedPageList!
-                        std::thread thComb, thReg, thVol;
-                        if ((m & REDUCT_COMBINE_MEMORY_LISTS) && ntBg.NtSetSystemInformation) {
-                            bgNotify(9, 1);
-                            thComb = std::thread([&]() {
-                                try {
-                                    BOOL bm = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-                                    if (!bm) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-                                    ScopedThreadAuthority cAuth;
-                                    auto tCb0 = std::chrono::steady_clock::now();
-                                    SMM_MEMORY_COMBINE_INFORMATION_EX cb{};
-                                    NTSTATUS_T stc = ntBg.NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, &cb, sizeof(cb));
-                                    double cbMs = ElapsedMs(tCb0);
-                                    LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"CombinePhysicalMemory NTSTATUS=" + FormatHexStatus(stc) +
-                                             L" Pages=" + std::to_wstring(cb.PagesCombined) + L" (" + std::to_wstring(static_cast<int>(cbMs)) + L" ms)");
-                                    bgNotify(9, 2, cbMs);
-                                    if (bm) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
-                                } catch (...) {}
-                            });
-                        }
-
-                        if (allowDiskFlush && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
-                            if ((m & REDUCT_REGISTRY_CACHE) && ntBg.NtSetSystemInformation) {
-                                bgNotify(2, 1);
-                                thReg = std::thread([&]() {
-                                    try {
-                                        BOOL bm = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-                                        if (!bm) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-                                        ScopedThreadAuthority rAuth;
-                                        auto tr0 = std::chrono::steady_clock::now();
-                                        NTSTATUS_T str = ntBg.NtSetSystemInformation(SystemRegistryReconciliationInformation, nullptr, 0);
-                                        double rMs = ElapsedMs(tr0);
-                                        LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"RegistryReconciliation NTSTATUS=" + FormatHexStatus(str) + L" (" + std::to_wstring(static_cast<int>(rMs)) + L" ms)");
-                                        bgNotify(2, 2, rMs);
-                                        if (bm) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
-                                    } catch (...) {}
-                                });
-                            }
-                            if (m & REDUCT_MODIFIED_FILE_CACHE) {
-                                bgNotify(4, 1);
-                                thVol = std::thread([&]() {
-                                    try {
-                                        auto tv0 = std::chrono::steady_clock::now();
-                                        int fl = 0, att = 0;
-                                        FlushMountedVolumesParallel(fl, att);
-                                        double vMs = ElapsedMs(tv0);
-                                        LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"VolFlush " + std::to_wstring(fl) + L"/" + std::to_wstring(att) + L" (" + std::to_wstring(static_cast<int>(vMs)) + L" ms)");
-                                        bgNotify(4, 2, vMs);
-                                    } catch (...) {}
-                                });
-                            }
-                        } else {
-                            if (m & REDUCT_REGISTRY_CACHE) bgNotify(2, 2, 0.0);
-                            if (m & REDUCT_MODIFIED_FILE_CACHE) bgNotify(4, 2, 0.0);
-                        }
-
-                        // Run ModifiedPageList immediately on this thread in parallel with Combine + Reg + VolFlush!
+                        // v9.1.0 FAST MODIFIED-FIRST BG_DRAIN (zero kernel PFN/NTFS lock contention!):
+                        // Stage 1: Flush ModifiedPageList IMMEDIATELY (eliminates the 6s serial wait behind VolFlush/Combine!)
                         if ((m & REDUCT_MODIFIED_LIST) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
                             auto tMod0 = std::chrono::steady_clock::now();
                             bgNotify(8, 1);
@@ -2013,7 +1954,6 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                                         ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c4, sizeof(c4));
                                     }
                                     uint64_t curMod = QueryMemoryStats().modified_bytes;
-                                    // Stop early once Modified list is under 256 MB or not shrinking meaningfully (prevents redundant 8s second pass!)
                                     if (curMod < 256ULL * 1024 * 1024 || (dp > 0 && curMod + (48ULL * 1024 * 1024) >= prevMod)) break;
                                     prevMod = curMod;
                                 }
@@ -2021,16 +1961,60 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                             bgNotify(8, 2, ElapsedMs(tMod0));
                         }
 
-                        if (thComb.joinable()) thComb.join();
-                        if (thReg.joinable()) thReg.join();
-                        if (thVol.joinable()) thVol.join();
+                        // Stage 2: CombinePhysicalMemory (RAM-only, after ModifiedList is drained)
+                        if ((m & REDUCT_COMBINE_MEMORY_LISTS) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
+                            auto tCb0 = std::chrono::steady_clock::now();
+                            bgNotify(9, 1);
+                            SMM_MEMORY_COMBINE_INFORMATION_EX cb{};
+                            NTSTATUS_T stc = ntBg.NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, &cb, sizeof(cb));
+                            double cbMs = ElapsedMs(tCb0);
+                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"CombinePhysicalMemory NTSTATUS=" + FormatHexStatus(stc) +
+                                     L" Pages=" + std::to_wstring(cb.PagesCombined) + L" (" + std::to_wstring(static_cast<int>(cbMs)) + L" ms)");
+                            bgNotify(9, 2, cbMs);
+                        }
 
-                        // Final residual Standby mop-up once all parallel drain threads finish
+                        // Stage 3: Parallel RegistryReconciliation (0x9B) + VolFlush (0x080, FAT32 ADMIN-direct)
+                        if (allowDiskFlush && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
+                            std::thread thReg, thVol;
+                            if ((m & REDUCT_REGISTRY_CACHE) && ntBg.NtSetSystemInformation) {
+                                bgNotify(2, 1);
+                                thReg = std::thread([&]() {
+                                    try {
+                                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                                        ScopedThreadAuthority rAuth;
+                                        auto tr0 = std::chrono::steady_clock::now();
+                                        NTSTATUS_T str = ntBg.NtSetSystemInformation(SystemRegistryReconciliationInformation, nullptr, 0);
+                                        double rMs = ElapsedMs(tr0);
+                                        LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"RegistryReconciliation NTSTATUS=" + FormatHexStatus(str) + L" (" + std::to_wstring(static_cast<int>(rMs)) + L" ms)");
+                                        bgNotify(2, 2, rMs);
+                                    } catch (...) {}
+                                });
+                            }
+                            if (m & REDUCT_MODIFIED_FILE_CACHE) {
+                                bgNotify(4, 1);
+                                thVol = std::thread([&]() {
+                                    try {
+                                        auto tv0 = std::chrono::steady_clock::now();
+                                        int fl = 0, att = 0;
+                                        FlushMountedVolumesParallel(fl, att);
+                                        double vMs = ElapsedMs(tv0);
+                                        LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"VolFlush " + std::to_wstring(fl) + L"/" + std::to_wstring(att) + L" (" + std::to_wstring(static_cast<int>(vMs)) + L" ms)");
+                                        bgNotify(4, 2, vMs);
+                                    } catch (...) {}
+                                });
+                            }
+                            if (thReg.joinable()) thReg.join();
+                            if (thVol.joinable()) thVol.join();
+                        } else {
+                            if (m & REDUCT_REGISTRY_CACHE) bgNotify(2, 2, 0.0);
+                            if (m & REDUCT_MODIFIED_FILE_CACHE) bgNotify(4, 2, 0.0);
+                        }
+
+                        // Final residual Standby mop-up
                         if (allowDiskFlush && (m & REDUCT_STANDBY_LIST) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
                             ULONG c4 = MemoryPurgeStandbyList;
                             ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c4, sizeof(c4));
                         }
-                        if (bgIoMode) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
 
                         MemoryStats postBg = QueryMemoryStats();
                         LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"POST-DRAIN SNAPSHOT (" + std::to_wstring(static_cast<int>(ElapsedMs(tBg0))) + L" ms) | " + FormatMemListsTrace(postBg));
