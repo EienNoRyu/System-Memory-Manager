@@ -1,3 +1,16 @@
+## [9.0.0] - 2026-12-08
+
+### Fixed
+- **Explorer-Restart Tray Icon Recovery (#13):** Registered `TaskbarCreated` with UIPI bypass (`ChangeWindowMessageFilterEx(hwnd, g_wmTaskbarCreated, MSGFLT_ALLOW)`) and added automatic `NIM_MODIFY -> FALSE -> NIM_ADD` watchdog self-healing inside `UpdateTrayIcon`, ensuring the system tray icon immediately reappears whenever `explorer.exe` crashes or restarts.
+- **Strict Zero-Trim Exclusion Guarantee (#8):** Defaulted `force_ring0_ws` to `false` (`ForceRing0WS_V3`) and bypassed global Ring-0 `MemoryEmptyWorkingSets` whenever any excluded process is actively running (Windows' kernel `MiEmptyAllWorkingSets` ignores `QUOTA_LIMITS_HARDWS_MIN_ENABLE`). Excluded apps now retain **~100% of their Working Set** while all other processes are trimmed via an upgraded 16-worker `ParallelTrimProcesses` engine. Also enforced strict Excluded-over-Monitored precedence inside `EvaluateMonitoredProcesses`.
+- **Sub-Second Fast RAM Cleaning (#9):** Moved slow synchronous disk-I/O regions (`RegistryCache 0x9B` and `ModifiedFileCache / VolFlush 0x080`) into asynchronous `BG_DRAIN` in Fast Mode, eliminated the redundant double Working-Set sweep when Ring-0 succeeds with 0 running exclusions, chained `QueryMemoryStats()` snapshots, and parallelized `SystemFileCache + RegistryCache + VolFlush` in Deep Sync mode.
+
+### Added
+- **Deep Cleaning Enhancements (#10):** Added All-Heaps compaction (`GetProcessHeaps` -> `HeapCompact`) in `REDUCT_VIRTUAL_RAM` and a post-flush Residual `MemoryPurgeStandbyList` mop-up after `RegistryCache`, `VolFlush`, and `CombinePhysicalMemory`.
+- **Crash-Resistance Hardening (#11):** Installed `SetUnhandledExceptionFilter` and `std::set_terminate` forensic handlers, wrapped all worker/`BG_DRAIN`/`ParallelTrim`/`VolFlush` threads in `try/catch(...)`, added atomic `RequestCleanerShutdown()` + `IsWindow()` guards to eliminate shutdown races, synchronized and bounded `GetCachedPeVersion` (`SRWLOCK`, max 2,048 entries), guarded `GetNtApi()` with `std::call_once`, and added automatic 10 MB log rotation.
+- **Security & Anti-Stutter Hardening (#12):** Enforced `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, added `IsProtectedSystemProcess` guards blocking `TerminateProcessForce`, `TerminateProcessTree`, `SuspendProcess`, and `RestartProcessByPid` from targeting critical OS processes (`smss`, `csrss`, `wininit`, `winlogon`, `services`, `lsass`, `dwm`, `Registry`, `MemCompression`, self), and added a 3-second Anti-Thrash disk-flush cooldown during rapid-fire cleaning bursts.
+- **Windows VM Hard-Use Stress & MP4 Video LBBDSA:** Verified on `windows-latest` (Windows Server 2025) with 20/20 Ring-0/Security/16-Thread Concurrency tests, Live Heavy-Use GUI Stress Storm (`SendMessageTimeoutW` ping latency + Handle/GDI/USER leak gates), and H.264 MP4 video evidence.
+
 # System Memory Manager v8.9.1 — Changelog (2026-12-06)
 
 ## Windows VM Full-Feature Tally, Issue #5 Responsive Fix & Control Division Compliance

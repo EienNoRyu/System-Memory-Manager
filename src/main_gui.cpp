@@ -627,7 +627,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v8.9.1 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v9.0.0 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -636,8 +636,15 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
         wcsncpy(g.nid.szInfoTitle, balloonTitle.c_str(), 63); g.nid.szInfoTitle[63] = L'\0';
         wcsncpy(g.nid.szInfo, balloonMsg.c_str(), 255); g.nid.szInfo[255] = L'\0';
     }
-    if (!g.tray_added) { Shell_NotifyIconW(NIM_ADD, &g.nid); g.tray_added = true; }
-    else Shell_NotifyIconW(NIM_MODIFY, &g.nid);
+    if (!g.tray_added) {
+        g.tray_added = (Shell_NotifyIconW(NIM_ADD, &g.nid) != FALSE);
+    } else if (!Shell_NotifyIconW(NIM_MODIFY, &g.nid)) {
+        // Explorer crashed or restarted and dropped the tray registration — self-heal immediately!
+        g.tray_added = (Shell_NotifyIconW(NIM_ADD, &g.nid) != FALSE);
+        if (g.tray_added) {
+            LogEvent(LogLevel::INFO, L"TRAY", L"System tray icon self-healed via NIM_ADD after Explorer restart.");
+        }
+    }
 }
 
 void SyncGlobalHotkey(HWND hwnd) {
@@ -690,6 +697,18 @@ void ToggleAbsoluteAuthority() {
     SwitchPermissionStage((g.auth.permission_stage == 2) ? 1 : 2);
 }
 
+static std::atomic<bool> g_shutting_down{false};
+
+static LONG WINAPI SmmUnhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
+    DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    std::wostringstream oss;
+    oss << L"FATAL UNHANDLED EXCEPTION Code=0x" << std::hex << std::uppercase << code
+        << L" Addr=0x" << reinterpret_cast<uintptr_t>(addr);
+    LogEvent(LogLevel::ERR, L"CRASH_GUARD", oss.str());
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 void StartAsyncClean(uint32_t mask, const std::wstring& source, bool is_manual) {
     if (is_manual && g.cfg.ask_confirm_clean) {
         if (MessageBoxW(g.hwnd, L"Execute RAM cleaning for all checked Parent Memory Regions?",
@@ -700,7 +719,8 @@ void StartAsyncClean(uint32_t mask, const std::wstring& source, bool is_manual) 
     g.last_clean_was_manual = is_manual;
 
     bool expectsBgDrain = (g.cfg.fast_1s_mode &&
-                           ((mask & REDUCT_MODIFIED_LIST) || (mask & REDUCT_COMBINE_MEMORY_LISTS)));
+                           ((mask & REDUCT_MODIFIED_LIST) || (mask & REDUCT_COMBINE_MEMORY_LISTS) ||
+                            (mask & REDUCT_REGISTRY_CACHE) || (mask & REDUCT_MODIFIED_FILE_CACHE)));
     g.clean_ui_active   = true;
     g.bg_drain_active   = expectsBgDrain;
     g.active_clean_mask = mask;
@@ -721,15 +741,21 @@ void StartAsyncClean(uint32_t mask, const std::wstring& source, bool is_manual) 
     HANDLE hTh = CreateThread(nullptr, 0, [](LPVOID param) -> DWORD {
         auto* j = static_cast<CleanJob*>(param);
         bool willBg = j->expectsBg;
-        CleanReport rep = CleanMemory(j->mask, j->source, j->excluded, j->fast_1s, j->force_r0, g.hwnd, WM_BG_DRAIN_DONE, WM_REGION_PROGRESS);
+        try {
+            CleanReport rep = CleanMemory(j->mask, j->source, j->excluded, j->fast_1s, j->force_r0, g.hwnd, WM_BG_DRAIN_DONE, WM_REGION_PROGRESS);
+            if (!g_shutting_down.load(std::memory_order_relaxed)) {
+                AcquireSRWLockExclusive(&g.report_lock);
+                g.last_report = std::move(rep); g.has_report = true;
+                ReleaseSRWLockExclusive(&g.report_lock);
+            }
+        } catch (...) {
+            LogEvent(LogLevel::ERR, L"CRASH_GUARD", L"Caught exception in StartAsyncClean worker thread.");
+        }
         delete j;
-        AcquireSRWLockExclusive(&g.report_lock);
-        g.last_report = std::move(rep); g.has_report = true;
-        ReleaseSRWLockExclusive(&g.report_lock);
-        // v8.9.1 FIX: Release g.cleaning immediately when foreground completes (~1-2s) so Quick Clean / Clean Memory
-        // are NEVER locked out while BG_DRAIN finishes Modified/Combine asynchronously in the background!
         g.cleaning.store(false);
-        PostMessageW(g.hwnd, WM_CLEAN_COMPLETE, willBg ? 1 : 0, 0);
+        if (!g_shutting_down.load(std::memory_order_relaxed) && g.hwnd && IsWindow(g.hwnd)) {
+            PostMessageW(g.hwnd, WM_CLEAN_COMPLETE, willBg ? 1 : 0, 0);
+        }
         return 0;
     }, job, 0, nullptr);
     if (hTh) CloseHandle(hTh); else { delete job; g.cleaning.store(false); g.clean_ui_active = false; g.bg_drain_active = false; KillTimer(g.hwnd, TIMER_CLEAN_COUNTDOWN); }
@@ -1454,6 +1480,11 @@ void EvaluateMonitoredProcesses(bool force_now = false) {
         uint64_t combinedWs = 0;
         for (const auto& p : g.processes) {
             if (ProcessMatchesPathRule(p, r.exe_path, r.name)) {
+                bool isExcl = false;
+                for (const auto& ex : g.cfg.excluded) {
+                    if (ProcessMatchesPathRule(p, ex.exe_path, ex.name)) { isExcl = true; break; }
+                }
+                if (isExcl) continue; // Strict Zero-Trim Exclusion always overrides Monitored!
                 combinedWs += p.working_set;
                 matchedPids.push_back({ p.pid, p.name });
             }
@@ -1823,11 +1854,11 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
         else if (id == IDC_CHK_AUTO_ENABLE)     { checked = g.cfg.auto_clean_enabled;    leftText = L"Enable Periodic Interval Auto-Clean Timer"; }
         else if (id == IDC_CHK_PHYS_THRESH)     { checked = g.cfg.phys_threshold_enabled;leftText = L"Enable Physical RAM Threshold Auto-Clean (When RAM > X%)"; }
         else if (id == IDC_CHK_VIRT_THRESH)     { checked = g.cfg.virt_threshold_enabled;leftText = L"Enable Virtual RAM (Pagefile) Threshold Auto-Clean (> X%)"; }
-        else if (id == IDC_CHK_FAST_1S)         { checked = g.cfg.fast_1s_mode;          leftText = L"Fast ~1.5s Mode (Flush Modified Pages in background; uncheck for Deep Sync Clean)"; }
+        else if (id == IDC_CHK_FAST_1S)         { checked = g.cfg.fast_1s_mode;          leftText = L"Fast Sub-Second Mode (Run Registry/VolFlush/Modified/Combine in background; uncheck for Deep Parallel)"; }
         else if (id == IDC_CHK_AUTH_STARTUP)    { checked = g.cfg.absolute_authority_on; leftText = L"Auto-activate Absolute Authority (SYSTEM + TrustedInstaller)"; }
         else if (id == IDC_CHK_SKIP_FULLSCR)    { checked = g.cfg.skip_fullscreen_game;  leftText = L"Skip Auto-Clean when a fullscreen game or D3D app is active"; }
         else if (id == IDC_CHK_GLOBAL_HOTKEY)   { checked = g.cfg.global_hotkey_enabled; leftText = L"Enable Global Hotkey (Ctrl + F1 for instant Quick Clean RAM)"; }
-        else if (id == IDC_CHK_FORCE_RING0_WS)  { checked = g.cfg.force_ring0_ws;        leftText = L"Ring-0 EmptyWorkingSets + Hard-WS Shield for Exclusions (Max RAM Clean)"; }
+        else if (id == IDC_CHK_FORCE_RING0_WS)  { checked = g.cfg.force_ring0_ws;        leftText = L"Force Global Ring-0 EmptyWorkingSets (Overrides Exclusions — Leave OFF to Strictly Protect Excluded Apps)"; }
 
         DrawCheckmark(mem, 2, (h - 15) / 2, 15, checked);
         SetBkMode(mem, TRANSPARENT);
@@ -2847,7 +2878,7 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v8.9.1", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v9.0.0", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = (rc.right < 1180) ? RECT{ 232, 13, 386, 39 } : RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -3800,7 +3831,15 @@ void CreateUI(HWND hwnd) {
     SwitchTab(0);
 }
 
+static UINT g_wmTaskbarCreated = 0;
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_wmTaskbarCreated != 0 && msg == g_wmTaskbarCreated) {
+        g.tray_added = false;
+        UpdateTrayIcon();
+        LogEvent(LogLevel::INFO, L"TRAY", L"Explorer restarted (TaskbarCreated) -> restored system tray icon automatically.");
+        return 0;
+    }
     switch (msg) {
     case WM_CREATE:
         g.hwnd = hwnd;
@@ -3826,6 +3865,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g.hist_net.push_back(g.hw.net_util_pct);
         g.hist_gpu.push_back(g.hw.gpu_vram_pct);
         g.hist_page.push_back(g.stats.page_pct);
+        g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+        if (g_wmTaskbarCreated) {
+            ChangeWindowMessageFilterEx(hwnd, g_wmTaskbarCreated, MSGFLT_ALLOW, nullptr);
+        }
         UpdateTrayIcon();
         SyncGlobalHotkey(hwnd);
         if (g.cfg.always_on_top) SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
@@ -4126,7 +4169,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CLEAN_COMPLETE: {
         bool waitingBg = (wParam != 0) && g.bg_drain_active;
-        // v8.9.1 FIX: Always re-enable clean buttons as soon as foreground finishes (~1-2s).
+        // v9.0.0 FIX: Always re-enable clean buttons as soon as foreground finishes (~1-2s).
         // If BG_DRAIN is active, keep region progress bars updating live in-place without locking the user out!
         EnableWindow(g.btnQuickClean, TRUE); EnableWindow(g.btnRunClean, TRUE);
         if (g.btnPurgeP0) EnableWindow(g.btnPurgeP0, TRUE);
@@ -4147,7 +4190,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v8.9.1", msgB);
+                UpdateTrayIcon(L"System Memory Manager v9.0.0", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -4785,7 +4828,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             uint32_t cd = static_cast<uint32_t>(std::max(5, _wtoi(cBuf)));
             auto selIdx = GetSelectedMonitoredIndices();
             if (selIdx.size() > 1) {
-                // v8.9.1 FIX: Bulk update Threshold & Cooldown for ALL checked/selected monitored processes!
+                // v9.0.0 FIX: Bulk update Threshold & Cooldown for ALL checked/selected monitored processes!
                 for (int idx : selIdx) {
                     if (idx >= 0 && static_cast<size_t>(idx) < g.cfg.monitored.size()) {
                         g.cfg.monitored[idx].threshold_mb = mb;
@@ -4882,7 +4925,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.9.1", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v9.0.0", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -4919,6 +4962,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SaveAppConfig(g.cfg);
         }
     }
+        g_shutting_down.store(true, std::memory_order_release);
+        RequestCleanerShutdown();
         UnregisterHotKey(hwnd, HOTKEY_QUICK_CLEAN);
         KillTimer(hwnd, TIMER_TELEMETRY); KillTimer(hwnd, TIMER_ANIM);
         KillTimer(hwnd, TIMER_CLEAN_COUNTDOWN); KillTimer(hwnd, TIMER_PERF_60FPS); KillTimer(hwnd, TIMER_IP_HOVER);
@@ -4947,6 +4992,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    SetUnhandledExceptionFilter(SmmUnhandledExceptionFilter);
+    std::set_terminate([]() {
+        LogEvent(LogLevel::ERR, L"CRASH_GUARD", L"std::terminate invoked — aborting cleanly.");
+        ExitProcess(1);
+    });
     EnableAllPrivileges(false);
     g.cfg = LoadAppConfig();
     g.auto_clean_countdown = g.cfg.auto_clean_interval_sec;
@@ -5004,14 +5055,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v8.9.1 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v9.0.0 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr
     );
     if (!hwnd) { Gdiplus::GdiplusShutdown(gdiplusToken); return 1; }
 
-    if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
+    if (HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         using PFN_DwmSet = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
         auto fn = reinterpret_cast<PFN_DwmSet>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
         if (fn) { BOOL dark = TRUE; fn(hwnd, 20, &dark, sizeof(dark)); }
