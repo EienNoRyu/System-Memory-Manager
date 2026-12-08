@@ -2722,10 +2722,16 @@ static uint64_t g_comp_backoff_until  = 0;
 
 } // namespace
 
-KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs, size_t max_tags) {
+KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs, size_t max_tags, bool sort_by_phys_ram) {
     KernelLeakSnapshot snap{};
     MemoryStats ms = QueryMemoryStats();
     snap.total_handles         = ms.handle_count;
+    snap.phys_total_bytes      = ms.phys_total;
+    snap.phys_used_bytes       = ms.phys_used;
+    snap.standby_bytes         = ms.standby_bytes;
+    snap.modified_bytes        = ms.modified_bytes;
+    snap.free_bytes            = ms.free_bytes + ms.zero_bytes;
+    snap.comp_ws_bytes         = ms.comp_ws_bytes;
     snap.kernel_paged_bytes    = ms.kernel_paged;
     snap.kernel_nonpaged_bytes = ms.kernel_nonpaged;
 
@@ -2751,10 +2757,14 @@ KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs, size_t max_tags) {
             he.handle_delta  = static_cast<int32_t>(pr.handles) - static_cast<int32_t>(base.handles);
             double mins      = std::max(0.05, static_cast<double>(nowMs - base.ts_ms) / 60000.0);
             he.handles_per_min = (nowMs > base.ts_ms + 3000ULL) ? (static_cast<double>(he.handle_delta) / mins) : 0.0;
-            he.nonpaged_pool = pr.nonpaged_pool;
-            he.paged_pool    = pr.paged_pool;
-            he.private_bytes = pr.private_bytes;
-            he.is_protected  = IsProtectedSystemProcess(pr.pid);
+            he.working_set         = pr.working_set;
+            he.private_working_set = std::min(pr.working_set, pr.private_bytes > 0 ? pr.private_bytes : pr.working_set);
+            he.phys_ram_pct        = (ms.phys_total > 0) ? (100.0 * static_cast<double>(pr.working_set) / static_cast<double>(ms.phys_total)) : 0.0;
+            snap.sum_proc_private_ws += he.private_working_set;
+            he.nonpaged_pool       = pr.nonpaged_pool;
+            he.paged_pool          = pr.paged_pool;
+            he.private_bytes       = pr.private_bytes;
+            he.is_protected        = IsProtectedSystemProcess(pr.pid);
             snap.top_handle_procs.push_back(std::move(he));
         }
         for (auto it = g_leak_baselines.begin(); it != g_leak_baselines.end(); ) {
@@ -2763,9 +2773,13 @@ KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs, size_t max_tags) {
         }
     }
     std::sort(snap.top_handle_procs.begin(), snap.top_handle_procs.end(),
-              [](const HandleLeakEntry& a, const HandleLeakEntry& b) {
+              [sort_by_phys_ram](const HandleLeakEntry& a, const HandleLeakEntry& b) {
+                  if (sort_by_phys_ram) {
+                      if (a.working_set != b.working_set) return a.working_set > b.working_set;
+                      return a.handle_count > b.handle_count;
+                  }
                   if (a.handle_count != b.handle_count) return a.handle_count > b.handle_count;
-                  return a.nonpaged_pool > b.nonpaged_pool;
+                  return a.working_set > b.working_set;
               });
     if (snap.top_handle_procs.size() > max_procs) snap.top_handle_procs.resize(max_procs);
     {
@@ -3217,6 +3231,63 @@ bool RunCompressionGovernorTick(uint32_t ws_threshold_mb, double ratio_degrade_p
         }
     }
     return trimmed;
+}
+
+
+// ============================================================================
+// v9.3.0: Batch Restart & Single-Way Batch Terminate (Issues #29 & #30)
+// ============================================================================
+BatchActionResult BatchRestartTargets(const std::vector<HandleLeakEntry>& targets, bool inherit_privileges) {
+    BatchActionResult res{};
+    for (const auto& t : targets) {
+        if (t.pid <= 4 || t.is_protected || IsProtectedSystemProcess(t.pid) || t.pid == GetCurrentProcessId()) {
+            res.skipped_protected++;
+            continue;
+        }
+        bool ok = false;
+        if (!t.hosted_services.empty()) {
+            std::wstring detail;
+            ok = RestartWindowsServiceByName(t.hosted_services[0], &detail);
+        } else if (!t.exe_path.empty()) {
+            DWORD newPid = 0;
+            ok = RestartProcessByPid(t.pid, t.exe_path, L"", inherit_privileges, &newPid);
+            if (ok && newPid > 0) res.new_pids.push_back(newPid);
+        }
+        if (ok) {
+            res.succeeded++;
+            res.reclaimed_ws_bytes += t.working_set;
+        } else {
+            res.failed++;
+        }
+    }
+    res.summary = L"Batch Restart: " + std::to_wstring(res.succeeded) + L" restarted (~" +
+                  FormatBytes(static_cast<int64_t>(res.reclaimed_ws_bytes)) + L" WS recycled), " +
+                  std::to_wstring(res.skipped_protected) + L" protected skipped, " +
+                  std::to_wstring(res.failed) + L" failed.";
+    LogEvent(LogLevel::INFO, L"LEAK_HUNTER", res.summary);
+    return res;
+}
+
+BatchActionResult BatchTerminateTargets(const std::vector<HandleLeakEntry>& targets) {
+    BatchActionResult res{};
+    for (const auto& t : targets) {
+        if (t.pid <= 4 || t.is_protected || IsProtectedSystemProcess(t.pid) || t.pid == GetCurrentProcessId()) {
+            res.skipped_protected++;
+            continue;
+        }
+        if (TerminateProcessForce(t.pid)) {
+            res.succeeded++;
+            res.reclaimed_ws_bytes += t.working_set;
+        } else {
+            res.failed++;
+        }
+    }
+    res.summary = L"Terminate: " + std::to_wstring(res.succeeded) + L" terminated (~" +
+                  FormatBytes(static_cast<int64_t>(res.reclaimed_ws_bytes)) + L" Physical RAM freed), " +
+                  std::to_wstring(res.skipped_protected) + L" protected skipped, " +
+                  std::to_wstring(res.failed) + L" failed.";
+    LogEvent(LogLevel::INFO, L"LEAK_HUNTER", res.summary);
+    return res;
 }
 
 } // namespace smm

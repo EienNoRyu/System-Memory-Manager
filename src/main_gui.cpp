@@ -168,7 +168,7 @@ constexpr int IDC_BTN_LOG_CLEAR     = 1705;
 constexpr int IDC_BTN_LOG_FOLDER    = 1706;
 constexpr int IDC_EDIT_LOGS         = 1707;
 
-// Tab 7: Kernel Pool & Handle Leak Hunter + Apex Toolkit (v9.2.0)
+// Tab 7: Kernel Pool & Handle Leak Hunter + Apex Toolkit (v9.3.0)
 constexpr int IDC_BTN_LEAK_SCAN        = 1801;
 constexpr int IDC_BTN_LEAK_RESET       = 1802;
 constexpr int IDC_BTN_LEAK_RESTART     = 1803;
@@ -176,9 +176,12 @@ constexpr int IDC_BTN_LEAK_TRIMCACHE   = 1804;
 constexpr int IDC_CHK_LEAK_WATCHDOG    = 1805;
 constexpr int IDC_LIST_LEAK_PROCS      = 1806;
 constexpr int IDC_LIST_LEAK_POOLS      = 1807;
-constexpr int IDC_BTN_LEAK_HANDLES     = 1808;
-constexpr int IDC_BTN_LEAK_CLOSE_HND   = 1809;
-constexpr int IDC_BTN_LEAK_RESTART_SVC = 1810;
+constexpr int IDC_BTN_LEAK_HANDLES       = 1808;
+constexpr int IDC_BTN_LEAK_CLOSE_HND     = 1809;
+constexpr int IDC_BTN_LEAK_RESTART_SVC   = 1810;
+constexpr int IDC_BTN_LEAK_SORT          = 1811;
+constexpr int IDC_BTN_LEAK_TERMINATE     = 1812;
+constexpr int IDC_BTN_LEAK_BATCH_RESTART = 1813;
 
 // Context Menus
 constexpr int IDM_TRAY_SHOW         = 2001;
@@ -437,17 +440,23 @@ struct AppState {
     HWND editLogs        = nullptr;
 
     // Tab 7: Kernel Pool & Handle Leak Hunter + Apex Toolkit
-    HWND btnLeakScan       = nullptr;
-    HWND btnLeakReset      = nullptr;
-    HWND btnLeakRestart    = nullptr;
-    HWND btnLeakRestartSvc = nullptr;
-    HWND btnLeakHandles    = nullptr;
-    HWND btnLeakCloseHnd   = nullptr;
-    HWND btnLeakTrimCache  = nullptr;
-    HWND chkLeakWatchdog   = nullptr;
-    HWND listLeakProcs     = nullptr;
-    HWND listLeakPools     = nullptr;
+    HWND btnLeakScan         = nullptr;
+    HWND btnLeakSort         = nullptr;
+    HWND btnLeakReset        = nullptr;
+    HWND btnLeakRestart      = nullptr;
+    HWND btnLeakBatchRestart = nullptr;
+    HWND btnLeakTerminate    = nullptr;
+    HWND btnLeakRestartSvc   = nullptr;
+    HWND btnLeakHandles      = nullptr;
+    HWND btnLeakCloseHnd     = nullptr;
+    HWND btnLeakTrimCache    = nullptr;
+    HWND chkLeakWatchdog     = nullptr;
+    HWND listLeakProcs       = nullptr;
+    HWND listLeakPools       = nullptr;
     KernelLeakSnapshot leak_snap{};
+    bool  leak_sort_by_phys_ram    = true;
+    RECT  leak_bar_rects[6]        = {};
+    DWORD leak_bar_pids[6]         = {};
     WorkloadProfileState active_profile{};
     uint64_t last_profile_eval_ms = 0;
     uint64_t last_comp_gov_ms     = 0;
@@ -666,7 +675,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v9.2.0 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v9.3.0 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -716,7 +725,7 @@ bool SyncGlobalHotkey(HWND hwnd) {
 
 void RefreshLeakHunterUI() {
     if (!g.listLeakProcs || !g.listLeakPools) return;
-    g.leak_snap = QueryKernelLeakSnapshot(60, 60);
+    g.leak_snap = QueryKernelLeakSnapshot(60, 60, g.leak_sort_by_phys_ram);
 
     SendMessageW(g.listLeakProcs, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(g.listLeakProcs);
@@ -742,15 +751,15 @@ void RefreshLeakHunterUI() {
             ListView_SetItemText(g.listLeakProcs, row, col, v.data());
         };
         setSub(1, std::to_wstring(e.pid));
-        setSub(2, std::to_wstring(e.handle_count));
-        setSub(3, (e.handle_delta >= 0 ? L"+" : L"") + std::to_wstring(e.handle_delta));
-        std::wostringstream rss; rss << std::fixed << std::setprecision(1) << e.handles_per_min;
-        setSub(4, rss.str());
-        setSub(5, FormatBytes(static_cast<int64_t>(e.nonpaged_pool)));
-        setSub(6, FormatBytes(static_cast<int64_t>(e.paged_pool)));
+        setSub(2, FormatBytes(static_cast<int64_t>(e.working_set)));
+        setSub(3, FormatBytes(static_cast<int64_t>(e.private_working_set)));
+        setSub(4, FormatPercent(e.phys_ram_pct, 1));
+        setSub(5, std::to_wstring(e.handle_count) + (e.handle_delta != 0 ? (L" (" + std::wstring(e.handle_delta > 0 ? L"+" : L"") + std::to_wstring(e.handle_delta) + L")") : L""));
+        setSub(6, FormatBytes(static_cast<int64_t>(e.nonpaged_pool)));
         std::wstring risk = e.is_protected ? L"OS Protected"
             : (e.handle_count >= g.cfg.leak_handle_threshold ? L"HIGH LEAK"
-               : (e.handle_count >= 3000 ? L"Elevated" : L"Normal"));
+               : (e.working_set >= 512ULL * 1024ULL * 1024ULL ? L"High RAM"
+                  : (e.handle_count >= 3000 ? L"Elevated" : L"Normal")));
         setSub(7, risk);
     }
     SendMessageW(g.listLeakProcs, WM_SETREDRAW, TRUE, 0);
@@ -779,6 +788,29 @@ void RefreshLeakHunterUI() {
     }
     SendMessageW(g.listLeakPools, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g.listLeakPools, nullptr, FALSE);
+    if (g.hwnd && g.active_tab == 7) {
+        RECT rG{ 14, 190, 4000, 336 };
+        InvalidateRect(g.hwnd, &rG, FALSE);
+    }
+}
+
+// Helper: collect checked items (or selected item if none checked) from Tab 7 listLeakProcs
+static std::vector<HandleLeakEntry> GetLeakHunterTargetEntries() {
+    std::vector<HandleLeakEntry> targets;
+    if (!g.listLeakProcs) return targets;
+    int cnt = ListView_GetItemCount(g.listLeakProcs);
+    for (int i = 0; i < cnt && static_cast<size_t>(i) < g.leak_snap.top_handle_procs.size(); ++i) {
+        if (ListView_GetCheckState(g.listLeakProcs, i)) {
+            targets.push_back(g.leak_snap.top_handle_procs[static_cast<size_t>(i)]);
+        }
+    }
+    if (targets.empty()) {
+        int sel = ListView_GetNextItem(g.listLeakProcs, -1, LVNI_SELECTED);
+        if (sel >= 0 && static_cast<size_t>(sel) < g.leak_snap.top_handle_procs.size()) {
+            targets.push_back(g.leak_snap.top_handle_procs[static_cast<size_t>(sel)]);
+        }
+    }
+    return targets;
 }
 
 void HideIpPopupIfVisible() {
@@ -1895,7 +1927,8 @@ void SwitchTab(int tab) {
     sw(g.btnLogRefresh, tab == 6); sw(g.btnLogClear, tab == 6); sw(g.btnLogFolder, tab == 6); sw(g.editLogs, tab == 6);
     if (tab == 6) RefreshFilteredLogs();
 
-    sw(g.btnLeakScan, tab == 7); sw(g.btnLeakReset, tab == 7); sw(g.btnLeakRestart, tab == 7);
+    sw(g.btnLeakScan, tab == 7); sw(g.btnLeakSort, tab == 7); sw(g.btnLeakReset, tab == 7);
+    sw(g.btnLeakBatchRestart, tab == 7); sw(g.btnLeakTerminate, tab == 7);
     sw(g.btnLeakRestartSvc, tab == 7); sw(g.btnLeakHandles, tab == 7); sw(g.btnLeakCloseHnd, tab == 7);
     sw(g.btnLeakTrimCache, tab == 7); sw(g.chkLeakWatchdog, tab == 7);
     sw(g.listLeakProcs, tab == 7); sw(g.listLeakPools, tab == 7);
@@ -3007,6 +3040,149 @@ void DrawSettingsCards(HDC hdc, RECT rc) {
     SelectObject(hdc, of);
 }
 
+
+void DrawLeakHunterGraphs(HDC hdc, RECT rc) {
+    int margin = 14, gTop = 192, gH = 138;
+    int totalW = std::max(600, static_cast<int>(rc.right - 2 * margin));
+    int gap = 8;
+    int w1 = (totalW - 2 * gap) * 34 / 100;
+    int w2 = (totalW - 2 * gap) * 33 / 100;
+    int w3 = totalW - 2 * gap - w1 - w2;
+
+    RECT c1{ margin, gTop, margin + w1, gTop + gH };
+    RECT c2{ c1.right + gap, gTop, c1.right + gap + w2, gTop + gH };
+    RECT c3{ c2.right + gap, gTop, c2.right + gap + w3, gTop + gH };
+    DrawRoundBox(hdc, c1, COL_PANEL, COL_BORDER, 8, 1);
+    DrawRoundBox(hdc, c2, COL_PANEL, COL_BORDER, 8, 1);
+    DrawRoundBox(hdc, c3, COL_PANEL, COL_BORDER, 8, 1);
+
+    SetBkMode(hdc, TRANSPARENT);
+    HGDIOBJ of = SelectObject(hdc, g.hFontBold);
+
+    // ---- Card 1: Physical RAM Composition Stacked Bar ----
+    SetTextColor(hdc, COL_BLUE_LT);
+    RECT h1{ c1.left + 10, c1.top + 6, c1.right - 10, c1.top + 22 };
+    std::wstring t1 = L"Physical RAM Breakdown (" + FormatBytes(static_cast<int64_t>(g.leak_snap.phys_used_bytes)) +
+                      L" / " + FormatBytes(static_cast<int64_t>(g.leak_snap.phys_total_bytes)) + L")";
+    DrawTextW(hdc, t1.c_str(), -1, &h1, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+    uint64_t tot = std::max<uint64_t>(1ULL, g.leak_snap.phys_total_bytes);
+    uint64_t kNP = g.leak_snap.kernel_nonpaged_bytes;
+    uint64_t kPG = g.leak_snap.kernel_paged_bytes;
+    uint64_t cmp = g.leak_snap.comp_ws_bytes;
+    uint64_t mod = g.leak_snap.modified_bytes;
+    uint64_t stb = g.leak_snap.standby_bytes;
+    uint64_t fre = g.leak_snap.free_bytes;
+    uint64_t known = kNP + kPG + cmp + mod;
+    uint64_t act = (g.leak_snap.phys_used_bytes > known) ? (g.leak_snap.phys_used_bytes - known) : g.leak_snap.sum_proc_private_ws;
+    uint64_t segVals[7] = { act, kNP, kPG, cmp, mod, stb, fre };
+    COLORREF segCols[7] = { COL_BLUE, RGB(239, 68, 68), COL_ORANGE, RGB(168, 85, 247), RGB(234, 179, 8), RGB(6, 182, 212), COL_GREEN };
+    const wchar_t* segLbls[7] = { L"Apps", L"NonPaged", L"Paged", L"Comp", L"Mod", L"Standby", L"Free" };
+
+    RECT barBg{ c1.left + 10, c1.top + 28, c1.right - 10, c1.top + 48 };
+    DrawRoundBox(hdc, barBg, COL_ROOT, COL_BORDER, 4, 1);
+    int barW = std::max(1, static_cast<int>(barBg.right - barBg.left - 2));
+    uint64_t segSum = 0; for (int i = 0; i < 7; ++i) segSum += segVals[i];
+    if (segSum == 0) segSum = tot;
+    int curX = barBg.left + 1;
+    for (int i = 0; i < 7; ++i) {
+        int sw = (i == 6) ? std::max(0, static_cast<int>(barBg.right - 1) - curX)
+                          : static_cast<int>((static_cast<double>(segVals[i]) / static_cast<double>(segSum)) * barW);
+        if (segVals[i] > 0 && sw < 2 && curX + 2 < barBg.right) sw = 2;
+        if (sw > 0 && curX < barBg.right - 1) {
+            RECT sr{ curX, barBg.top + 1, std::min<LONG>(barBg.right - 1, curX + sw), barBg.bottom - 1 };
+            HBRUSH br = CreateSolidBrush(segCols[i]); FillRect(hdc, &sr, br); DeleteObject(br);
+            curX += sw;
+        }
+    }
+    SelectObject(hdc, g.hFontSmall);
+    for (int i = 0; i < 7; ++i) {
+        int col = i % 2;
+        int row = i / 2;
+        int lx = c1.left + 10 + col * ((w1 - 20) / 2);
+        int ly = c1.top + 56 + row * 19;
+        RECT swR{ lx, ly + 3, lx + 9, ly + 12 };
+        HBRUSH br = CreateSolidBrush(segCols[i]); FillRect(hdc, &swR, br); DeleteObject(br);
+        SetTextColor(hdc, COL_TEXT);
+        RECT txR{ lx + 13, ly, lx + (w1 - 20) / 2 - 4, ly + 16 };
+        std::wstring s = std::wstring(segLbls[i]) + L": " + FormatBytes(static_cast<int64_t>(segVals[i]));
+        DrawTextW(hdc, s.c_str(), -1, &txR, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+
+    // ---- Card 2: Top 6 Physical RAM Consumers (Clickable Interactive Bar Chart) ----
+    SelectObject(hdc, g.hFontBold); SetTextColor(hdc, COL_GREEN_LT);
+    RECT h2{ c2.left + 10, c2.top + 6, c2.right - 10, c2.top + 22 };
+    DrawTextW(hdc, L"Top 6 Physical RAM Consumers (Click Bar to Select)", -1, &h2, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+    for (int i = 0; i < 6; ++i) { g.leak_bar_rects[i] = RECT{0,0,0,0}; g.leak_bar_pids[i] = 0; }
+    std::vector<const HandleLeakEntry*> byRam;
+    byRam.reserve(g.leak_snap.top_handle_procs.size());
+    for (const auto& e : g.leak_snap.top_handle_procs) byRam.push_back(&e);
+    std::sort(byRam.begin(), byRam.end(), [](const HandleLeakEntry* a, const HandleLeakEntry* b) { return a->working_set > b->working_set; });
+    uint64_t maxWs = (!byRam.empty() && byRam[0]->working_set > 0) ? byRam[0]->working_set : 1ULL;
+    SelectObject(hdc, g.hFontSmall);
+    for (size_t i = 0; i < byRam.size() && i < 6; ++i) {
+        const auto* e = byRam[i];
+        int ry = c2.top + 26 + static_cast<int>(i) * 18;
+        RECT rowR{ c2.left + 8, ry, c2.right - 8, ry + 16 };
+        g.leak_bar_rects[i] = rowR;
+        g.leak_bar_pids[i]  = e->pid;
+        int nameW = std::min(120, (w2 - 20) * 38 / 100);
+        int valW  = 86;
+        int bLeft = c2.left + 10 + nameW + 4;
+        int bRight = std::max(bLeft + 20, c2.right - 10 - valW);
+        RECT tr{ c2.left + 10, ry, c2.left + 10 + nameW, ry + 16 };
+        SetTextColor(hdc, e->is_protected ? COL_MUTED : COL_TEXT);
+        DrawTextW(hdc, e->name.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        RECT bg{ bLeft, ry + 3, bRight, ry + 13 };
+        HBRUSH hBg = CreateSolidBrush(COL_ROOT); FillRect(hdc, &bg, hBg); DeleteObject(hBg);
+        int fw = std::max(2, static_cast<int>((static_cast<double>(e->working_set) / static_cast<double>(maxWs)) * (bRight - bLeft)));
+        RECT fg{ bLeft, ry + 3, std::min<LONG>(bRight, bLeft + fw), ry + 13 };
+        COLORREF bc = e->is_protected ? RGB(100, 116, 139) : (e->working_set >= 512ULL * 1024ULL * 1024ULL ? RGB(239, 68, 68) : COL_BLUE);
+        HBRUSH hFg = CreateSolidBrush(bc); FillRect(hdc, &fg, hFg); DeleteObject(hFg);
+        RECT vr{ bRight + 4, ry, c2.right - 8, ry + 16 };
+        SetTextColor(hdc, COL_BLUE_LT);
+        std::wstring vs = FormatBytes(static_cast<int64_t>(e->working_set)) + L" (" + FormatPercent(e->phys_ram_pct, 1) + L")";
+        DrawTextW(hdc, vs.c_str(), -1, &vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+
+    // ---- Card 3: Top 6 Kernel Pool Tags & .sys Drivers ----
+    SelectObject(hdc, g.hFontBold); SetTextColor(hdc, COL_ORANGE);
+    RECT h3{ c3.left + 10, c3.top + 6, c3.right - 10, c3.top + 22 };
+    DrawTextW(hdc, L"Top 6 Kernel Pool Tags & .sys Drivers (NonPaged + Paged)", -1, &h3, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+    uint64_t maxPool = 1ULL;
+    if (!g.leak_snap.top_pool_tags.empty()) {
+        maxPool = std::max<uint64_t>(1ULL, g.leak_snap.top_pool_tags[0].nonpaged_bytes + g.leak_snap.top_pool_tags[0].paged_bytes);
+    }
+    SelectObject(hdc, g.hFontSmall);
+    for (size_t i = 0; i < g.leak_snap.top_pool_tags.size() && i < 6; ++i) {
+        const auto& pt = g.leak_snap.top_pool_tags[i];
+        uint64_t pb = pt.nonpaged_bytes + pt.paged_bytes;
+        int ry = c3.top + 26 + static_cast<int>(i) * 18;
+        int lblW = std::min(132, (w3 - 20) * 42 / 100);
+        int valW = 68;
+        int bLeft = c3.left + 10 + lblW + 4;
+        int bRight = std::max(bLeft + 20, c3.right - 10 - valW);
+        RECT tr{ c3.left + 10, ry, c3.left + 10 + lblW, ry + 16 };
+        SetTextColor(hdc, COL_TEXT);
+        std::wstring plbl = pt.tag + (pt.driver_name.empty() ? L"" : (L" " + pt.driver_name));
+        DrawTextW(hdc, plbl.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        RECT bg{ bLeft, ry + 3, bRight, ry + 13 };
+        HBRUSH hBg = CreateSolidBrush(COL_ROOT); FillRect(hdc, &bg, hBg); DeleteObject(hBg);
+        int fw = std::max(2, static_cast<int>((static_cast<double>(pb) / static_cast<double>(maxPool)) * (bRight - bLeft)));
+        RECT fg{ bLeft, ry + 3, std::min<LONG>(bRight, bLeft + fw), ry + 13 };
+        COLORREF bc = (pt.nonpaged_bytes >= pt.paged_bytes) ? RGB(239, 68, 68) : COL_ORANGE;
+        HBRUSH hFg = CreateSolidBrush(bc); FillRect(hdc, &fg, hFg); DeleteObject(hFg);
+        RECT vr{ bRight + 4, ry, c3.right - 8, ry + 16 };
+        SetTextColor(hdc, COL_ORANGE);
+        std::wstring vs = FormatBytes(static_cast<int64_t>(pb));
+        DrawTextW(hdc, vs.c_str(), -1, &vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    SelectObject(hdc, of);
+}
+
 void PaintWindow(HWND hwnd) {
     PAINTSTRUCT ps{};
     HDC hdc = BeginPaint(hwnd, &ps);
@@ -3021,7 +3197,7 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v9.2.0", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v9.3.0", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = (rc.right < 1180) ? RECT{ 232, 13, 386, 39 } : RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -3111,6 +3287,8 @@ void PaintWindow(HWND hwnd) {
         DrawTextW(mem, L"Log Level:", -1, &l1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         DrawTextW(mem, L"Entity Filter:", -1, &l2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(mem, of);
+    } else if (g.active_tab == 7) {
+        DrawLeakHunterGraphs(mem, rc);
     }
 
     of = SelectObject(mem, g.hFontSmall); SetTextColor(mem, COL_MUTED);
@@ -3739,18 +3917,24 @@ void LayoutControls(HWND hwnd) {
     place(g.btnLogClear,    w - 154, 156, 140, 28);
     place(g.editLogs,       14,      194, w - 28, h - 224);
 
-    // Tab 7: Kernel Pool & Handle Leak Hunter + Apex Toolkit
-    place(g.btnLeakScan,       14,  156, 108, 28);
-    place(g.btnLeakReset,      128, 156, 108, 28);
-    place(g.btnLeakHandles,    242, 156, 124, 28);
-    place(g.btnLeakCloseHnd,   372, 156, 146, 28);
-    place(g.btnLeakRestart,    524, 156, 128, 28);
-    place(g.btnLeakRestartSvc, 658, 156, 124, 28);
-    place(g.btnLeakTrimCache,  788, 156, 124, 28);
-    place(g.chkLeakWatchdog,   920, 159, std::max(150, w - 934), 22);
-    int leakSplit = (w - 36) / 2;
-    place(g.listLeakProcs,     14,                 194, leakSplit,               h - 224);
-    place(g.listLeakPools,     14 + leakSplit + 8, 194, w - 28 - leakSplit - 8,  h - 224);
+    // Tab 7: RAM Analyzer & Leak Hunter + Live Graphs + Apex Toolkit (v9.3.0)
+    int lx = 14;
+    auto putT7 = [&](HWND hw, int bw) { place(hw, lx, 156, bw, 28); lx += bw + 4; };
+    putT7(g.btnLeakScan,         68);
+    putT7(g.btnLeakSort,         110);
+    putT7(g.btnLeakHandles,      94);
+    putT7(g.btnLeakCloseHnd,     84);
+    putT7(g.btnLeakBatchRestart, 106);
+    putT7(g.btnLeakRestartSvc,   92);
+    putT7(g.btnLeakTerminate,    86);
+    putT7(g.btnLeakTrimCache,    86);
+    putT7(g.btnLeakReset,        86);
+    place(g.chkLeakWatchdog, lx + 4, 159, std::max(130, w - lx - 18), 22);
+    int leakSplit = (w - 36) * 54 / 100;
+    int leakTblY  = 338;
+    int leakTblH  = std::max(160, h - leakTblY - 28);
+    place(g.listLeakProcs, 14,                 leakTblY, leakSplit,              leakTblH);
+    place(g.listLeakPools, 14 + leakSplit + 8, leakTblY, w - 28 - leakSplit - 8, leakTblH);
 
     if (hdwp) EndDeferWindowPos(hdwp);
     if (std::abs(w - g.last_layout_w) >= 2) {
@@ -3762,9 +3946,9 @@ void LayoutControls(HWND hwnd) {
         if (!procW.empty() && !HasSavedProcColWidths()) AutoSizeListViewColumns(g.listProcs, procW.data(), static_cast<int>(procW.size()), w - 28);
         AutoSizeListViewColumns(g.listMonitored, kMonW,  8, w - 28);
         AutoSizeListViewColumns(g.listExcluded,  kExclW, 5, w - 28);
-        static const int kLeakPW[8] = { 26, 8, 10, 9, 10, 12, 12, 13 };
+        static const int kLeakPW[8] = { 25, 8, 12, 12, 9, 11, 11, 12 };
         static const int kLeakKW[6] = { 11, 14, 14, 11, 24, 26 };
-        int lkHalf = (w - 36) / 2;
+        int lkHalf = (w - 36) * 54 / 100;
         if (g.listLeakProcs) AutoSizeListViewColumns(g.listLeakProcs, kLeakPW, 8, lkHalf);
         if (g.listLeakPools) AutoSizeListViewColumns(g.listLeakPools, kLeakKW, 6, w - 28 - lkHalf - 8);
     }
@@ -4031,21 +4215,23 @@ void CreateUI(HWND hwnd) {
     SetWindowTheme(g.editLogs, L"DarkMode_Explorer", nullptr);
     setFont(g.editLogs, g.hFontMono);
 
-    // Tab 7: Kernel Pool & Handle Leak Hunter + Apex Toolkit
-    g.btnLeakScan       = mkBtn(L"Scan Leaks",         IDC_BTN_LEAK_SCAN,        false);
-    g.btnLeakReset      = mkBtn(L"Reset Base",         IDC_BTN_LEAK_RESET,       false);
-    g.btnLeakHandles    = mkBtn(L"Inspect Handles",    IDC_BTN_LEAK_HANDLES,     false);
-    g.btnLeakCloseHnd   = mkBtn(L"Close Stale Hnd",    IDC_BTN_LEAK_CLOSE_HND,   false);
-    g.btnLeakRestart    = mkBtn(L"Restart Process",    IDC_BTN_LEAK_RESTART,     false);
-    g.btnLeakRestartSvc = mkBtn(L"Restart Service",    IDC_BTN_LEAK_RESTART_SVC, false);
-    g.btnLeakTrimCache  = mkBtn(L"Trim Cache",         IDC_BTN_LEAK_TRIMCACHE,   false);
-    g.chkLeakWatchdog   = mkBtn(L"",                   IDC_CHK_LEAK_WATCHDOG,    false);
+    // Tab 7: RAM Analyzer & Leak Hunter + Live Graphs + Apex Toolkit (v9.3.0)
+    g.btnLeakScan         = mkBtn(L"Scan",           IDC_BTN_LEAK_SCAN,          false);
+    g.btnLeakSort         = mkBtn(L"Sort: Phys RAM", IDC_BTN_LEAK_SORT,          false);
+    g.btnLeakHandles      = mkBtn(L"Inspect Hnd",    IDC_BTN_LEAK_HANDLES,       false);
+    g.btnLeakCloseHnd     = mkBtn(L"Close Hnd",      IDC_BTN_LEAK_CLOSE_HND,     false);
+    g.btnLeakBatchRestart = mkBtn(L"Batch Restart",  IDC_BTN_LEAK_BATCH_RESTART, false);
+    g.btnLeakRestartSvc   = mkBtn(L"Restart Svc",    IDC_BTN_LEAK_RESTART_SVC,   false);
+    g.btnLeakTerminate    = mkBtn(L"Terminate",      IDC_BTN_LEAK_TERMINATE,     false);
+    g.btnLeakTrimCache    = mkBtn(L"Trim Cache",     IDC_BTN_LEAK_TRIMCACHE,     false);
+    g.btnLeakReset        = mkBtn(L"Reset Base",     IDC_BTN_LEAK_RESET,         false);
+    g.chkLeakWatchdog     = mkBtn(L"",               IDC_CHK_LEAK_WATCHDOG,      false);
 
     g.listLeakProcs = CreateWindowExW(0, WC_LISTVIEWW, L"",
-        WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        WS_CHILD | LVS_REPORT | LVS_SHOWSELALWAYS,
         0, 0, 400, 300, hwnd, reinterpret_cast<HMENU>(IDC_LIST_LEAK_PROCS), nullptr, nullptr);
-    styleLV(g.listLeakProcs, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    const wchar_t* leakPCols[] = { L"Process", L"PID", L"Handles", L"Delta", L"Rate/min", L"NonPaged", L"Paged", L"Risk" };
+    styleLV(g.listLeakProcs, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    const wchar_t* leakPCols[] = { L"Process (Check for Batch)", L"PID", L"Phys RAM", L"Priv WS", L"% RAM", L"Handles", L"NonPaged", L"Risk" };
     for (int i = 0; i < 8; ++i) {
         LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH; c.cx = (i == 0 ? 150 : 75);
         c.pszText = const_cast<LPWSTR>(leakPCols[i]);
@@ -4100,7 +4286,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g.hist_gpu.push_back(0.0);
         g.hist_page.push_back(g.stats.page_pct);
 
-        // v9.2.0 FIX (#20): Offload slow GPU_PDH init (1.3-3.4s) & initial 400-process scan (0.7-3.5s)
+        // v9.3.0 FIX (#20): Offload slow GPU_PDH init (1.3-3.4s) & initial 400-process scan (0.7-3.5s)
         // to an async background thread so the GUI window appears in < 250 ms!
         HANDLE hWarm = CreateThread(nullptr, 0, [](LPVOID pHwnd) -> DWORD {
             HWND target = static_cast<HWND>(pHwnd);
@@ -4174,6 +4360,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int targetStage = (relX < cw / 3) ? 0 : ((relX < (2 * cw) / 3) ? 1 : 2);
             SwitchPermissionStage(targetStage);
             return 0;
+        }
+        if (g.active_tab == 7 && g.listLeakProcs) {
+            for (int i = 0; i < 6; ++i) {
+                if (g.leak_bar_pids[i] != 0 && PtInRect(&g.leak_bar_rects[i], pt)) {
+                    DWORD targetPid = g.leak_bar_pids[i];
+                    int cnt = ListView_GetItemCount(g.listLeakProcs);
+                    for (int r = 0; r < cnt; ++r) {
+                        LVITEMW li{}; li.mask = LVIF_PARAM; li.iItem = r;
+                        if (ListView_GetItem(g.listLeakProcs, &li) && static_cast<DWORD>(li.lParam) == targetPid) {
+                            ListView_SetItemState(g.listLeakProcs, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+                            ListView_SetItemState(g.listLeakProcs, r, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                            ListView_EnsureVisible(g.listLeakProcs, r, FALSE);
+                            SetFocus(g.listLeakProcs);
+                            SetStatusToast(L"Selected PID " + std::to_wstring(targetPid) + L" from Physical RAM chart.");
+                            return 0;
+                        }
+                    }
+                }
+            }
         }
         if (g.active_tab == 1 && PtInRect(&g.rcIpBox, pt)) {
             g.cfg.restart_inherit_privs = !g.cfg.restart_inherit_privs;
@@ -4482,7 +4687,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CLEAN_COMPLETE: {
         bool waitingBg = (wParam != 0) && g.bg_drain_active;
-        // v9.2.0 FIX (#15): Keep Quick Clean / Clean Memory buttons DISABLED while BG_DRAIN is still
+        // v9.3.0 FIX (#15): Keep Quick Clean / Clean Memory buttons DISABLED while BG_DRAIN is still
         // actively draining Modified Pages / Registry / Volumes / Combine Lists — only re-enable on WM_BG_DRAIN_DONE!
         if (!waitingBg) {
             EnableWindow(g.btnQuickClean, TRUE); EnableWindow(g.btnRunClean, TRUE);
@@ -4511,7 +4716,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v9.2.0", msgB);
+                UpdateTrayIcon(L"System Memory Manager v9.3.0", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -5063,7 +5268,47 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         else if (id == IDC_CHK_FORCE_RING0_WS)      toggleCfg(g.cfg.force_ring0_ws, g.chkForceRing0Ws);
         else if (id == IDC_CHK_WORKLOAD_PROFILES)   toggleCfg(g.cfg.workload_profiles_enabled, g.chkWorkloadProfiles);
         else if (id == IDC_CHK_COMP_GOVERNOR)       toggleCfg(g.cfg.comp_governor_enabled, g.chkCompGovernor);
-        else if (id == IDC_BTN_LEAK_SCAN) { RefreshLeakHunterUI(); SetStatusToast(L"Leak Hunter scanned " + std::to_wstring(g.leak_snap.top_handle_procs.size()) + L" procs & " + std::to_wstring(g.leak_snap.top_pool_tags.size()) + L" Ring-0 pool tags (.sys attributed)."); }
+        else if (id == IDC_BTN_LEAK_SCAN) { RefreshLeakHunterUI(); SetStatusToast(L"Analyzed " + std::to_wstring(g.leak_snap.top_handle_procs.size()) + L" procs & " + std::to_wstring(g.leak_snap.top_pool_tags.size()) + L" Ring-0 pool tags."); }
+        else if (id == IDC_BTN_LEAK_SORT) {
+            g.leak_sort_by_phys_ram = !g.leak_sort_by_phys_ram;
+            SetWindowTextW(g.btnLeakSort, g.leak_sort_by_phys_ram ? L"Sort: Phys RAM" : L"Sort: Handles");
+            RefreshLeakHunterUI();
+            SetStatusToast(g.leak_sort_by_phys_ram ? L"Sorted Leak & RAM Analyzer by Physical RAM (Working Set)." : L"Sorted Leak & RAM Analyzer by Handle Count.");
+        }
+        else if (id == IDC_BTN_LEAK_BATCH_RESTART) {
+            auto targets = GetLeakHunterTargetEntries();
+            if (targets.empty()) {
+                SetStatusToast(L"Check or select one or more processes in the left table first.");
+            } else {
+                uint64_t estWs = 0;
+                for (const auto& t : targets) if (!t.is_protected) estWs += t.working_set;
+                std::wstring msg = L"Batch Restart " + std::to_wstring(targets.size()) + L" selected/checked target(s) (~" +
+                                   FormatBytes(static_cast<int64_t>(estWs)) + L" Physical RAM)?\n\n"
+                                   L"svchost.exe hosts will restart their specific Windows service safely; protected OS processes are skipped.";
+                if (MessageBoxW(hwnd, msg.c_str(), L"Confirm Batch Restart", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                    auto br = BatchRestartTargets(targets, g.cfg.restart_inherit_privs);
+                    RefreshLeakHunterUI();
+                    SetStatusToast(br.summary);
+                }
+            }
+        }
+        else if (id == IDC_BTN_LEAK_TERMINATE) {
+            auto targets = GetLeakHunterTargetEntries();
+            if (targets.empty()) {
+                SetStatusToast(L"Check or select one or more processes in the left table first.");
+            } else {
+                uint64_t estWs = 0;
+                for (const auto& t : targets) if (!t.is_protected) estWs += t.working_set;
+                std::wstring msg = L"Permanently TERMINATE (single-way, no restart) " + std::to_wstring(targets.size()) +
+                                   L" target(s) to immediately reclaim ~" + FormatBytes(static_cast<int64_t>(estWs)) +
+                                   L" Physical RAM?\n\nProtected OS processes are strictly skipped.";
+                if (MessageBoxW(hwnd, msg.c_str(), L"Confirm Single-Way Terminate", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                    auto tr = BatchTerminateTargets(targets);
+                    RefreshLeakHunterUI();
+                    SetStatusToast(tr.summary);
+                }
+            }
+        }
         else if (id == IDC_BTN_LEAK_HANDLES) {
             int sel = ListView_GetNextItem(g.listLeakProcs, -1, LVNI_SELECTED);
             if (sel >= 0 && static_cast<size_t>(sel) < g.leak_snap.top_handle_procs.size()) {
@@ -5269,7 +5514,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             uint32_t cd = static_cast<uint32_t>(std::max(5, _wtoi(cBuf)));
             auto selIdx = GetSelectedMonitoredIndices();
             if (selIdx.size() > 1) {
-                // v9.2.0 FIX: Bulk update Threshold & Cooldown for ALL checked/selected monitored processes!
+                // v9.3.0 FIX: Bulk update Threshold & Cooldown for ALL checked/selected monitored processes!
                 for (int idx : selIdx) {
                     if (idx >= 0 && static_cast<size_t>(idx) < g.cfg.monitored.size()) {
                         g.cfg.monitored[idx].threshold_mb = mb;
@@ -5366,7 +5611,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v9.2.0", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v9.3.0", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -5496,7 +5741,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v9.2.0 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v9.3.0 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr

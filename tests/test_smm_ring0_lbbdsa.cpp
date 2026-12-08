@@ -476,6 +476,73 @@ int wmain() {
               "\", CfgWsMB=" + std::to_string(acL.comp_governor_ws_mb));
     }
 
+    // 29. Issue #27 Verification: Accurate Per-Process Physical RAM Analysis & Sort Toggle (Phys RAM vs Handles)
+    {
+        KernelLeakSnapshot ramSnap = QueryKernelLeakSnapshot(40, 20, true);
+        KernelLeakSnapshot hndSnap = QueryKernelLeakSnapshot(40, 20, false);
+        bool ramOrdered = (ramSnap.top_handle_procs.size() >= 2 &&
+                           ramSnap.top_handle_procs[0].working_set >= ramSnap.top_handle_procs[1].working_set &&
+                           ramSnap.top_handle_procs[0].working_set > 0 &&
+                           ramSnap.top_handle_procs[0].phys_ram_pct > 0.0);
+        bool hndOrdered = (hndSnap.top_handle_procs.size() >= 2 &&
+                           hndSnap.top_handle_procs[0].handle_count >= hndSnap.top_handle_procs[1].handle_count);
+        Check("29. Issue #27 Per-Process Physical RAM Analysis & Sort Toggle (Phys RAM vs Handles)",
+              ramOrdered && hndOrdered,
+              "TopRAM=" + std::to_string(ramSnap.top_handle_procs[0].working_set / (1024ULL * 1024ULL)) + " MB (" +
+              std::to_string(static_cast<int>(ramSnap.top_handle_procs[0].phys_ram_pct)) + "%), TopHnd=" +
+              std::to_string(hndSnap.top_handle_procs[0].handle_count));
+    }
+
+    // 30. Issue #28 Verification: Live RAM Composition & Top-Consumer Graph Telemetry
+    {
+        KernelLeakSnapshot gsnap = QueryKernelLeakSnapshot(20, 20, true);
+        bool okGraph = (gsnap.phys_total_bytes > 0 && gsnap.phys_used_bytes > 0 &&
+                        gsnap.sum_proc_private_ws > 0 && !gsnap.top_pool_tags.empty());
+        Check("30. Issue #28 Live RAM Composition & Kernel Pool Graph Telemetry",
+              okGraph,
+              "PhysUsed=" + std::to_string(gsnap.phys_used_bytes / (1024ULL * 1024ULL)) + "/" +
+              std::to_string(gsnap.phys_total_bytes / (1024ULL * 1024ULL)) + " MB, PrivWS=" +
+              std::to_string(gsnap.sum_proc_private_ws / (1024ULL * 1024ULL)) + " MB, Standby=" +
+              std::to_string(gsnap.standby_bytes / (1024ULL * 1024ULL)) + " MB");
+    }
+
+    // 31. Issue #29 Verification: Single-Way BatchTerminateTargets (Protected Guard + Live Hog Termination)
+    {
+        STARTUPINFOW siT{}; siT.cb = sizeof(siT);
+        PROCESS_INFORMATION piT{};
+        std::wstring cmdT = L"\"" + hogExe + L"\" 64";
+        BOOL okSpawn = CreateProcessW(hogExe.c_str(), cmdT.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &siT, &piT);
+        Sleep(400);
+        HandleLeakEntry prot{}; prot.pid = 4; prot.name = L"System"; prot.is_protected = true;
+        HandleLeakEntry victim{}; victim.pid = okSpawn ? piT.dwProcessId : 0; victim.name = L"smm_memhog.exe"; victim.exe_path = hogExe;
+        victim.working_set = okSpawn ? GetPidWsBytes(piT.dwProcessId) : 0;
+        BatchActionResult tr = BatchTerminateTargets({ prot, victim });
+        if (piT.hProcess) { WaitForSingleObject(piT.hProcess, 2000); CloseHandle(piT.hProcess); CloseHandle(piT.hThread); }
+        Check("31. Issue #29 Single-Way Terminate (Protected PID4 Skipped + Live Target Terminated)",
+              okSpawn && tr.skipped_protected == 1 && tr.succeeded == 1 && tr.reclaimed_ws_bytes > 30ULL * 1024ULL * 1024ULL,
+              "Terminated=" + std::to_string(tr.succeeded) + ", SkippedProt=" + std::to_string(tr.skipped_protected) +
+              ", Reclaimed=" + std::to_string(tr.reclaimed_ws_bytes / (1024ULL * 1024ULL)) + " MB");
+    }
+
+    // 32. Issue #30 Verification: Multi-Select BatchRestartTargets (Protected Guard + Live Batch Restart)
+    {
+        STARTUPINFOW siB{}; siB.cb = sizeof(siB);
+        PROCESS_INFORMATION piB{};
+        std::wstring cmdB = L"\"" + hogExe + L"\" 48";
+        BOOL okSpawn = CreateProcessW(hogExe.c_str(), cmdB.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &siB, &piB);
+        Sleep(400);
+        HandleLeakEntry prot{}; prot.pid = 4; prot.name = L"System"; prot.is_protected = true;
+        HandleLeakEntry victim{}; victim.pid = okSpawn ? piB.dwProcessId : 0; victim.name = L"smm_memhog.exe"; victim.exe_path = hogExe;
+        victim.working_set = okSpawn ? GetPidWsBytes(piB.dwProcessId) : 0;
+        BatchActionResult br = BatchRestartTargets({ prot, victim }, false);
+        if (piB.hProcess) { CloseHandle(piB.hProcess); CloseHandle(piB.hThread); }
+        for (DWORD npid : br.new_pids) TerminateProcessForce(npid);
+        Check("32. Issue #30 Multi-Select Batch Restart (Protected Skipped + Live Process Relaunched)",
+              okSpawn && br.skipped_protected == 1 && br.succeeded == 1 && !br.new_pids.empty(),
+              "Restarted=" + std::to_string(br.succeeded) + ", NewPID=" +
+              std::to_string(br.new_pids.empty() ? 0 : br.new_pids[0]) + ", SkippedProt=" + std::to_string(br.skipped_protected));
+    }
+
     RequestCleanerShutdown();
     // Clean teardown
     if (piMon.hProcess) { TerminateProcess(piMon.hProcess, 0); WaitForSingleObject(piMon.hProcess, 2000); CloseHandle(piMon.hProcess); CloseHandle(piMon.hThread); }
