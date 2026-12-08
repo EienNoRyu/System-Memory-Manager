@@ -512,10 +512,15 @@ int wmain() {
         PROCESS_INFORMATION piT{};
         std::wstring cmdT = L"\"" + hogExe + L"\" 64";
         BOOL okSpawn = CreateProcessW(hogExe.c_str(), cmdT.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &siT, &piT);
-        Sleep(400);
+        uint64_t wsT = 0;
+        for (int w = 0; okSpawn && w < 30; ++w) {
+            Sleep(100);
+            wsT = GetPidWsBytes(piT.dwProcessId);
+            if (wsT >= 48ULL * 1024ULL * 1024ULL) break;
+        }
         HandleLeakEntry prot{}; prot.pid = 4; prot.name = L"System"; prot.is_protected = true;
         HandleLeakEntry victim{}; victim.pid = okSpawn ? piT.dwProcessId : 0; victim.name = L"smm_memhog.exe"; victim.exe_path = hogExe;
-        victim.working_set = okSpawn ? GetPidWsBytes(piT.dwProcessId) : 0;
+        victim.working_set = wsT;
         BatchActionResult tr = BatchTerminateTargets({ prot, victim });
         if (piT.hProcess) { WaitForSingleObject(piT.hProcess, 2000); CloseHandle(piT.hProcess); CloseHandle(piT.hThread); }
         Check("31. Issue #29 Single-Way Terminate (Protected PID4 Skipped + Live Target Terminated)",
