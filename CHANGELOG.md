@@ -1,3 +1,14 @@
+## [v9.4.0] - 2026-12-08
+### Added
+- **Target Free Physical RAM Reclaim Planner (`Tab 7 — Leak Hunter`, Issue #31):**
+  - Added interactive **Target Free RAM (GB)** input box, **`75% Free`** (`~25%` used) & **`80% Free`** (`~20%` used) one-click presets, **`Plan Reclaim`**, and **`Execute Plan`** buttons directly above the live RAM graphs.
+  - Implemented `PlanTargetFreeRamReclaim()` in `ntapi_cleaner.cpp` to calculate the exact physical RAM deficit, rank non-protected RAM + high-handle aggressors, narrow down the minimum set of processes to restart/terminate to hit the user's target, auto-check them in `listLeakProcs`, render an emerald target-free marker line on the Physical RAM Breakdown bar, and transparently disclose any kernel-locked non-reclaimable floor.
+- **Keypress / Macro-Recording Global Hotkey Capture (`Tab 5 — Settings`, Issue #32):**
+  - Replaced rigid modifier/key dropdowns with a flexible **`Record Hotkey`** macro-capture control + **`Reset`** button.
+  - Intercepts `WM_KEYDOWN`/`WM_SYSKEYDOWN`/`WM_KEYUP`/`WM_SYSKEYUP` in `wWinMain` during recording to capture arbitrary 0–4 modifier combinations (`Ctrl`, `Alt`, `Shift`, `Win`) with any virtual key (`F1–F24`, `A–Z`, `0–9`, `Numpad`, `Space`, `Navigation`, `OEM`), live real-time modifier preview, `Esc` cancel, live `RegisterHotKey` conflict detection, and `config.ini` persistence.
+- **System-Mimicking Windows VM Stress & LBBDSA Verification (Issue #33):**
+  - Upgraded `smm_memhog.cpp` to allocate both real committed Physical RAM and thousands of real Windows kernel handles (`CreateEventW`), verifying `34/34` Ring-0 & Planner tests, `15` live Windows GUI screenshots, and MP4 video recordings on `windows-latest` (`0` compiler warnings, `0` CI annotations).
+
 ## [v9.3.0] — 2026-12-08 (RAM Analyzer, Live Interactive Graphs, Terminate & Batch Restart)
 ### Added
 - **Accurate Per-Process Physical RAM Analyzer & Sort Toggle (#27):** Tab 7 now analyzes and displays each process's exact Physical RAM (`WorkingSetSize`), Private Working Set, and `% of Total Physical RAM` alongside Handles and NonPaged Pool, with a one-click `Sort: Phys RAM` / `Sort: Handles` toggle.

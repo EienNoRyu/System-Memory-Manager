@@ -543,6 +543,78 @@ int wmain() {
               std::to_string(br.new_pids.empty() ? 0 : br.new_pids[0]) + ", SkippedProt=" + std::to_string(br.skipped_protected));
     }
 
+    // 33. Issue #31 & #33 Verification: System-Mimicking RAM + Handle Swarm & Target Free Physical RAM Reclaim Planner
+    {
+        struct SwarmSpec { int mb; int handles; };
+        SwarmSpec specs[4] = { {600, 2500}, {450, 1200}, {300, 800}, {180, 500} };
+        std::vector<PROCESS_INFORMATION> swarm;
+        for (int i = 0; i < 4; ++i) {
+            STARTUPINFOW siS{}; siS.cb = sizeof(siS);
+            PROCESS_INFORMATION piS{};
+            std::wstring cmdS = L"\"" + hogExe + L"\" " + std::to_wstring(specs[i].mb) + L" - " + std::to_wstring(specs[i].handles);
+            if (CreateProcessW(hogExe.c_str(), cmdS.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, appDir.c_str(), &siS, &piS)) {
+                swarm.push_back(piS);
+            }
+        }
+        Sleep(1800); // Let all 4 swarm processes commit pages & open kernel handles
+
+        KernelLeakSnapshot swarmSnap = QueryKernelLeakSnapshot(120, 60, true);
+        uint64_t availBefore = (swarmSnap.phys_total_bytes > swarmSnap.phys_used_bytes)
+                               ? (swarmSnap.phys_total_bytes - swarmSnap.phys_used_bytes) : 0ULL;
+        // Request +900 MB more free physical RAM -> planner must narrow down ONLY the top aggressors (~2-3 procs), NOT all 4 and NOT PID 4
+        uint64_t targetFree = availBefore + 900ULL * 1024ULL * 1024ULL;
+        TargetReclaimPlan plan = PlanTargetFreeRamReclaim(swarmSnap, targetFree);
+
+        bool noProtected = true;
+        bool hasSwarmHog = false;
+        for (const auto& t : plan.recommended_targets) {
+            if (t.pid <= 4 || t.is_protected) noProtected = false;
+            if (t.name.find(L"smm_memhog") != std::wstring::npos) hasSwarmHog = true;
+        }
+        BatchActionResult termRes = BatchTerminateTargets(plan.recommended_targets);
+        Sleep(800);
+        MemoryStats msAfter = QueryMemoryStats();
+        int64_t actualGainedMB = (static_cast<int64_t>(msAfter.phys_avail) - static_cast<int64_t>(availBefore)) / (1024LL * 1024LL);
+
+        // Teardown any remaining swarm processes
+        for (auto& piS : swarm) {
+            TerminateProcess(piS.hProcess, 0);
+            WaitForSingleObject(piS.hProcess, 1500);
+            CloseHandle(piS.hProcess);
+            CloseHandle(piS.hThread);
+        }
+
+        bool ok33 = (swarm.size() == 4 && !plan.target_already_met && plan.target_achievable_safely &&
+                     noProtected && hasSwarmHog &&
+                     plan.recommended_targets.size() >= 2 && plan.recommended_targets.size() <= 4 &&
+                     termRes.succeeded >= 2 && actualGainedMB >= 700);
+        Check("33. Issue #31/#33 System-Mimicking Swarm (1.53 GB + 5000 Hnd) Target Free RAM Planner & Live Reclaim",
+              ok33,
+              "Narrowed=" + std::to_string(plan.recommended_targets.size()) + " procs, Planned=" +
+              std::to_string(plan.planned_reclaim_bytes / (1024ULL * 1024ULL)) + " MB, LiveOSGained=" +
+              std::to_string(actualGainedMB) + " MB, ProjUsed=" + std::to_string(static_cast<int>(plan.projected_used_pct)) + "%");
+    }
+
+    // 34. Issue #32 Verification: 3-Modifier Macro Hotkey (Ctrl+Alt+Shift+F9) Persistence & Live RegisterHotKey
+    {
+        AppConfig hkCfg = LoadAppConfig();
+        hkCfg.global_hotkey_enabled = true;
+        hkCfg.global_hotkey_mods    = MOD_CONTROL | MOD_ALT | MOD_SHIFT; // 7
+        hkCfg.global_hotkey_vk      = VK_F9;                             // 120
+        SaveAppConfig(hkCfg);
+        AppConfig hkLoad = LoadAppConfig();
+        BOOL regOk = RegisterHotKey(nullptr, 0x5159, hkLoad.global_hotkey_mods, hkLoad.global_hotkey_vk);
+        if (regOk) UnregisterHotKey(nullptr, 0x5159);
+        // Restore default Ctrl+F1 for clean baseline
+        hkCfg.global_hotkey_mods = MOD_CONTROL;
+        hkCfg.global_hotkey_vk   = VK_F1;
+        SaveAppConfig(hkCfg);
+        Check("34. Issue #32 Arbitrary 3-Modifier Macro Hotkey (Ctrl+Alt+Shift+F9) Persistence & RegisterHotKey",
+              hkLoad.global_hotkey_mods == (MOD_CONTROL | MOD_ALT | MOD_SHIFT) && hkLoad.global_hotkey_vk == VK_F9 && regOk != FALSE,
+              "Mods=" + std::to_string(hkLoad.global_hotkey_mods) + ", VK=" + std::to_string(hkLoad.global_hotkey_vk) +
+              ", LiveRegisterHotKey=" + std::string(regOk ? "OK" : "FAIL"));
+    }
+
     RequestCleanerShutdown();
     // Clean teardown
     if (piMon.hProcess) { TerminateProcess(piMon.hProcess, 0); WaitForSingleObject(piMon.hProcess, 2000); CloseHandle(piMon.hProcess); CloseHandle(piMon.hThread); }

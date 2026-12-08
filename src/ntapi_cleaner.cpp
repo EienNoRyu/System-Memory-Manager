@@ -3290,4 +3290,82 @@ BatchActionResult BatchTerminateTargets(const std::vector<HandleLeakEntry>& targ
     return res;
 }
 
+
+// ============================================================================
+// v9.4.0: Target Free Physical RAM Reclaim Planner (Issue #31)
+// ============================================================================
+TargetReclaimPlan PlanTargetFreeRamReclaim(const KernelLeakSnapshot& snap, uint64_t target_free_bytes) {
+    TargetReclaimPlan plan{};
+    plan.phys_total_bytes    = snap.phys_total_bytes;
+    plan.current_avail_bytes = (snap.phys_total_bytes > snap.phys_used_bytes)
+                               ? (snap.phys_total_bytes - snap.phys_used_bytes) : 0ULL;
+    plan.target_free_bytes   = std::min(target_free_bytes, snap.phys_total_bytes);
+    plan.kernel_locked_bytes = snap.kernel_nonpaged_bytes + snap.kernel_paged_bytes;
+
+    DWORD selfPid = GetCurrentProcessId();
+    std::vector<HandleLeakEntry> eligible;
+    eligible.reserve(snap.top_handle_procs.size());
+    for (const auto& e : snap.top_handle_procs) {
+        if (e.pid <= 4 || e.pid == selfPid || e.is_protected || IsProtectedSystemProcess(e.pid)) continue;
+        uint64_t eff = (e.private_working_set > 0) ? e.private_working_set : e.working_set;
+        if (eff == 0) continue;
+        eligible.push_back(e);
+        plan.max_safe_reclaim_bytes += eff;
+    }
+
+    auto effRam = [](const HandleLeakEntry& e) -> uint64_t {
+        return (e.private_working_set > 0) ? e.private_working_set : e.working_set;
+    };
+    auto scoreEntry = [&](const HandleLeakEntry& e) -> uint64_t {
+        uint64_t base = effRam(e);
+        // Slightly prioritize high-handle-count aggressors (>= 2500 handles) that also pin kernel file/section locks
+        uint64_t handleBonus = (e.handle_count >= 2500) ? (static_cast<uint64_t>(e.handle_count) * 4096ULL) : 0ULL;
+        return base + handleBonus;
+    };
+    std::sort(eligible.begin(), eligible.end(), [&](const HandleLeakEntry& a, const HandleLeakEntry& b) {
+        return scoreEntry(a) > scoreEntry(b);
+    });
+
+    if (plan.current_avail_bytes >= plan.target_free_bytes) {
+        plan.target_already_met       = true;
+        plan.target_achievable_safely = true;
+        plan.projected_used_pct       = (plan.phys_total_bytes > 0)
+            ? (100.0 * static_cast<double>(snap.phys_used_bytes) / static_cast<double>(plan.phys_total_bytes)) : 0.0;
+        plan.summary = L"Target already met: " + FormatBytes(static_cast<int64_t>(plan.current_avail_bytes)) +
+                       L" free >= " + FormatBytes(static_cast<int64_t>(plan.target_free_bytes)) + L" target.";
+        LogEvent(LogLevel::INFO, L"LEAK_HUNTER", L"[TargetPlan] " + plan.summary);
+        return plan;
+    }
+
+    plan.deficit_bytes = plan.target_free_bytes - plan.current_avail_bytes;
+    for (const auto& e : eligible) {
+        plan.recommended_targets.push_back(e);
+        plan.planned_reclaim_bytes += effRam(e);
+        if (plan.planned_reclaim_bytes >= plan.deficit_bytes) break;
+    }
+
+    uint64_t projUsed = (snap.phys_used_bytes > plan.planned_reclaim_bytes)
+                        ? (snap.phys_used_bytes - plan.planned_reclaim_bytes) : 0ULL;
+    plan.projected_used_pct = (plan.phys_total_bytes > 0)
+        ? (100.0 * static_cast<double>(projUsed) / static_cast<double>(plan.phys_total_bytes)) : 0.0;
+    plan.target_achievable_safely = (plan.planned_reclaim_bytes >= plan.deficit_bytes);
+
+    wchar_t pctBuf[32] = {};
+    swprintf(pctBuf, 31, L"%.1f%%", plan.projected_used_pct);
+    if (plan.target_achievable_safely) {
+        plan.summary = L"Need +" + FormatBytes(static_cast<int64_t>(plan.deficit_bytes)) +
+                       L" -> Auto-selected " + std::to_wstring(plan.recommended_targets.size()) +
+                       L" proc(s) (~" + FormatBytes(static_cast<int64_t>(plan.planned_reclaim_bytes)) +
+                       L" reclaim -> ~" + std::wstring(pctBuf) + L" used)";
+    } else {
+        plan.summary = L"Need +" + FormatBytes(static_cast<int64_t>(plan.deficit_bytes)) +
+                       L" -> Max safe reclaim: " + std::to_wstring(plan.recommended_targets.size()) +
+                       L" proc(s) (~" + FormatBytes(static_cast<int64_t>(plan.planned_reclaim_bytes)) +
+                       L" -> ~" + std::wstring(pctBuf) + L" used; Kernel pools: " +
+                       FormatBytes(static_cast<int64_t>(plan.kernel_locked_bytes)) + L")";
+    }
+    LogEvent(LogLevel::INFO, L"LEAK_HUNTER", L"[TargetPlan] " + plan.summary);
+    return plan;
+}
+
 } // namespace smm
