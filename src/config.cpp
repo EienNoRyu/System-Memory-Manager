@@ -41,10 +41,16 @@ AppConfig LoadAppConfig() {
     c.fast_1s_mode             = GetPrivateProfileIntW(L"General", L"Fast1sMode", 1, path.c_str()) != 0;
     c.skip_fullscreen_game     = GetPrivateProfileIntW(L"General", L"SkipFullscreen", 0, path.c_str()) != 0;
     c.global_hotkey_enabled    = GetPrivateProfileIntW(L"General", L"GlobalHotkey", 1, path.c_str()) != 0;
+    c.global_hotkey_mods       = static_cast<uint32_t>(GetPrivateProfileIntW(L"General", L"GlobalHotkeyMods", MOD_CONTROL, path.c_str())) & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN);
+    if (c.global_hotkey_mods == 0) c.global_hotkey_mods = MOD_CONTROL;
+    c.global_hotkey_vk         = static_cast<uint32_t>(GetPrivateProfileIntW(L"General", L"GlobalHotkeyVK", VK_F1, path.c_str()));
+    if (c.global_hotkey_vk < 0x20 || c.global_hotkey_vk > 0x87) c.global_hotkey_vk = VK_F1;
     c.absolute_authority_on    = GetPrivateProfileIntW(L"General", L"AbsoluteAuthority", 0, path.c_str()) != 0;
     c.permission_stage         = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"PermissionStage", c.absolute_authority_on ? 2 : 1, path.c_str())), 0, 2);
     c.restart_inherit_privs    = GetPrivateProfileIntW(L"General", L"RestartInheritPrivs", 0, path.c_str()) != 0;
     c.force_ring0_ws           = GetPrivateProfileIntW(L"General", L"ForceRing0WS_V3", 0, path.c_str()) != 0;
+    c.leak_watchdog_enabled    = GetPrivateProfileIntW(L"General", L"LeakWatchdogEnabled", 0, path.c_str()) != 0;
+    c.leak_handle_threshold    = static_cast<uint32_t>(std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"LeakHandleThreshold", 10000, path.c_str())), 1000, 500000));
     c.log_level                = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"LogLevel", 0, path.c_str())), 0, 2);
     c.refresh_interval_ms      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"RefreshMs", 1000, path.c_str())), 250, 10000);
 
@@ -193,10 +199,14 @@ void SaveAppConfig(const AppConfig& c) {
     putB(L"General", L"Fast1sMode", c.fast_1s_mode);
     putB(L"General", L"SkipFullscreen", c.skip_fullscreen_game);
     putB(L"General", L"GlobalHotkey", c.global_hotkey_enabled);
+    putI(L"General", L"GlobalHotkeyMods", static_cast<int>(c.global_hotkey_mods));
+    putI(L"General", L"GlobalHotkeyVK", static_cast<int>(c.global_hotkey_vk));
     putB(L"General", L"AbsoluteAuthority", c.absolute_authority_on);
     putI(L"General", L"PermissionStage", c.permission_stage);
     putB(L"General", L"RestartInheritPrivs", c.restart_inherit_privs);
     putB(L"General", L"ForceRing0WS_V3", c.force_ring0_ws);
+    putB(L"General", L"LeakWatchdogEnabled", c.leak_watchdog_enabled);
+    putI(L"General", L"LeakHandleThreshold", static_cast<int>(c.leak_handle_threshold));
     putI(L"General", L"LogLevel", c.log_level);
     putI(L"General", L"RefreshMs", c.refresh_interval_ms);
 

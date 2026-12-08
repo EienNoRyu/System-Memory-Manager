@@ -79,14 +79,14 @@ def capture_hwnd(hwnd, out_png: pathlib.Path, include_popups=False):
     return w, h
 
 def tab_center_x(cw: int, idx: int) -> int:
-    tw = [182, 156, 108, 208, 204, 84, 142]
+    tw = [174, 148, 102, 190, 186, 80, 134, 136]
     tot = sum(tw)
-    avail = max(400, cw - 28 - 6 * 6)
+    avail = max(400, cw - 28 - 7 * 6)
     if tot > avail:
         scale = avail / tot
         used = 0
-        for i in range(7):
-            tw[i] = max(60, avail - used) if i == 6 else max(58, int(tw[i] * scale))
+        for i in range(8):
+            tw[i] = max(60, avail - used) if i == 7 else max(58, int(tw[i] * scale))
             used += tw[i]
     x = 14
     for i in range(idx):
@@ -137,17 +137,20 @@ def main():
         encoding="utf-8",
     )
 
+    t_launch0 = time.perf_counter()
     proc = subprocess.Popen([str(ROOT / "SystemMemoryManager.exe")], cwd=str(ROOT))
     try:
         hwnd = None
-        for _ in range(40):
+        for _ in range(200):
             hwnd = find_smm_hwnd()
             if hwnd:
                 break
-            time.sleep(0.25)
+            time.sleep(0.05)
+        startup_ms = (time.perf_counter() - t_launch0) * 1000.0
         if not hwnd:
             raise RuntimeError("SystemMemoryManager.exe window did not appear within 10s")
-        time.sleep(2.0)
+        log(f"[GUI-STARTUP] Cold window visible in {startup_ms:.1f} ms (Target < 2000 ms)")
+        time.sleep(1.5)
 
         rcC = RECT()
         user32.GetClientRect(hwnd, ctypes.byref(rcC))
@@ -218,7 +221,12 @@ def main():
         click_client(hwnd, tab_center_x(cw, 6), 128)
         time.sleep(1.0)
         capture_hwnd(hwnd, EVID / "11_tab6_trace_logs.png")
-        log("[GUI] All 11 native Windows GUI screenshots captured cleanly.")
+
+        # 7b. Tab 7: Kernel Pool & Handle Leak Hunter (v9.1.0)
+        click_client(hwnd, tab_center_x(cw, 7), 128)
+        time.sleep(1.2)
+        capture_hwnd(hwnd, EVID / "12_tab7_leak_hunter.png")
+        log("[GUI] All 12 native Windows GUI screenshots (including Tab 7 Leak Hunter) captured cleanly.")
 
         # 8. Live Heavy-Use GUI Stress Storm + Anti-Stutter UI Ping + GDI/USER/Handle Leak Check + MP4 Video
         kernel32 = ctypes.windll.kernel32
@@ -276,8 +284,48 @@ def main():
         subprocess.run([
             ff, "-y", "-framerate", "5", "-i", str(frames_dir / "f_%03d.png"),
             "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(EVID / "after_fix_v9_0_0_stress.mp4")
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(EVID / "after_fix_v9_1_0_stress.mp4")
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # 8b. Issue #19 Live Dual-Mode ffmpeg gdigrab Stress Test (Excluded vs Non-Excluded under Deepest Ring-0 Clean)
+        psapi = ctypes.windll.psapi
+        class PMC(ctypes.Structure):
+            _fields_ = [("cb", wt.DWORD), ("PageFaultCount", wt.DWORD), ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t), ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t), ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t), ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t)]
+        def get_ws_mb(pid):
+            hp = kernel32.OpenProcess(0x0400 | 0x0010, False, pid)
+            if not hp:
+                return 0.0
+            pmc = PMC()
+            pmc.cb = ctypes.sizeof(PMC)
+            ok = psapi.GetProcessMemoryInfo(hp, ctypes.byref(pmc), pmc.cb)
+            kernel32.CloseHandle(hp)
+            return (pmc.WorkingSetSize / (1024 * 1024)) if ok else 0.0
+
+        ff_name = pathlib.Path(ff).name
+        for mode_lbl, excl_ff in [("excluded", True), ("unexcluded", False)]:
+            out_mp4 = EVID / f"live_recorder_{mode_lbl}_v9_1_0.mp4"
+            ff_proc = subprocess.Popen([
+                ff, "-y", "-f", "gdigrab", "-framerate", "15", "-t", "5", "-i", "desktop",
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(out_mp4)
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(1.2)
+            ws_b = get_ws_mb(ff_proc.pid)
+            cfg_base = (
+                "[General]\nMask=1023\nFast1sMode=1\nPermissionStage=2\nForceRing0WS_V3=1\n"
+                + (f"[Excluded]\nCount=1\nItem0={ff_name}|{ff}|2026-12-08 00:00:00\n" if excl_ff else "[Excluded]\nCount=0\n")
+            )
+            (ROOT / "config.ini").write_text(cfg_base, encoding="utf-8")
+            subprocess.run([str(ROOT / "SystemMemoryManager.exe"), "--clean"], cwd=str(ROOT), timeout=30)
+            ws_a = get_ws_mb(ff_proc.pid)
+            ff_proc.wait(timeout=15)
+            sz_kb = out_mp4.stat().st_size // 1024 if out_mp4.exists() else 0
+            ret_pct = (100.0 * ws_a / ws_b) if ws_b > 0 else 0.0
+            log(f"[LIVE-RECORDER-{mode_lbl.upper()}] {ff_name} (PID {ff_proc.pid}) WS: {ws_b:.1f} MB -> {ws_a:.1f} MB (Retained={ret_pct:.1f}%) | Video={out_mp4.name} ({sz_kb} KB)")
         import shutil
         shutil.rmtree(frames_dir, ignore_errors=True)
 
@@ -294,7 +342,7 @@ def main():
         if not tray_ok:
             raise RuntimeError("TaskbarCreated tray icon recovery did not trigger!")
 
-        log(f"[GUI-STRESS] Pings={pings_ok}/{pings_tot} MaxPing={max_ping_ms:.1f}ms | Handles {hc0}->{hc1} (d={hc_delta}) | GDI {gdi0}->{gdi1} (d={gdi_delta}) | USER {usr0}->{usr1} (d={usr_delta}) | Video=after_fix_v9_0_0_stress.mp4")
+        log(f"[GUI-STRESS] Pings={pings_ok}/{pings_tot} MaxPing={max_ping_ms:.1f}ms | Handles {hc0}->{hc1} (d={hc_delta}) | GDI {gdi0}->{gdi1} (d={gdi_delta}) | USER {usr0}->{usr1} (d={usr_delta}) | Video=after_fix_v9_1_0_stress.mp4")
         if pings_ok != pings_tot or max_ping_ms > 200.0 or gdi_delta > 30 or usr_delta > 30:
             raise RuntimeError(f"GUI Stress Gate failed: pings={pings_ok}/{pings_tot}, max_ping={max_ping_ms:.1f}ms, gdi_d={gdi_delta}, usr_d={usr_delta}")
     finally:
