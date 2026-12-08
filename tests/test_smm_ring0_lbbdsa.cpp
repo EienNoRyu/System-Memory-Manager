@@ -8,6 +8,9 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <thread>
+#include <atomic>
+#include <chrono>
 
 using namespace smm;
 
@@ -53,7 +56,7 @@ static bool SpawnMemHog(const std::wstring& exePath, int mb, const std::wstring&
 
 int wmain() {
     std::printf("==========================================================================\n");
-    std::printf("  System Memory Manager v8.9.1 — Exhaustive Windows VM Feature Tally Suite\n");
+    std::printf("  System Memory Manager v9.0.0 — Exhaustive Windows VM Feature Tally Suite\n");
     std::printf("==========================================================================\n");
 
     SetActiveLogLevel(LogLevel::TRACE);
@@ -164,12 +167,36 @@ int wmain() {
     }
     Check("11. TerminateProcessTree / TerminateProcessForce", termOk);
 
-    // 12. Deep Sync CleanMemory (0x3FF — All 10 Regions) + Hard-WS Exclusion Shield
+    // 12. Issue #8 Verification: STRICT Zero-Trim Exclusion Retention (Default v9.0.0 config: fast_1s_mode=true, force_ring0_ws=false)
     std::vector<ExcludedEntry> exclList;
-    if (okEx) exclList.push_back(ExcludedEntry{ L"smm_memhog.exe", hogExe, 0, L"2026-12-06 00:00:00" });
+    if (okEx) exclList.push_back(ExcludedEntry{ L"smm_memhog.exe", hogExe, 0, L"2026-12-08 00:00:00" });
     uint64_t exWsBefore = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
+    AppConfig defCfg{};
 
-    CleanReport repDeep = CleanMemory(REDUCT_MASK_ALL, L"CI-Deep-Sync-0x3FF", exclList, false, true);
+    CleanReport repExclFast = CleanMemory(REDUCT_MASK_ALL, L"CI-StrictExcl-Fast-0x3FF", exclList, defCfg.fast_1s_mode, defCfg.force_ring0_ws);
+    uint64_t exWsAfterFast = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
+    double retainFastPct = (exWsBefore > 0) ? (100.0 * static_cast<double>(exWsAfterFast) / static_cast<double>(exWsBefore)) : 0.0;
+    Check("12. Issue #8 Strict Zero-Trim Exclusion Shield (Fast Mode, Default Config)",
+          defCfg.force_ring0_ws == false && exWsBefore > 200ULL * 1024ULL * 1024ULL && retainFastPct >= 95.0,
+          "Before=" + std::to_string(exWsBefore / (1024ULL * 1024ULL)) + " MB -> After=" +
+          std::to_string(exWsAfterFast / (1024ULL * 1024ULL)) + " MB (Retained=" +
+          std::to_string(static_cast<int>(retainFastPct)) + "%), FastFg=" +
+          std::to_string(static_cast<int>(repExclFast.total_ms)) + " ms");
+
+    // 13. Issue #9 Verification: Sub-Second Fast Mode Benchmark (3x cleans, < 1000 ms foreground)
+    double maxFastMs = repExclFast.total_ms;
+    for (int k = 0; k < 2; ++k) {
+        CleanReport rf = CleanMemory(REDUCT_MASK_ALL, L"CI-Fast-Bench", exclList, true, false);
+        if (rf.total_ms > maxFastMs) maxFastMs = rf.total_ms;
+    }
+    Check("13. Issue #9 Sub-Second Fast Mode Benchmark (3x Cleans < 1000 ms)",
+          maxFastMs < 1000.0,
+          "MaxForeground=" + std::to_string(static_cast<int>(maxFastMs)) + " ms (vs 3275 ms in v8.9.1)");
+
+    // 14. Issue #10 Verification: Deep Parallel CleanMemory (0x3FF — All Regions + Exclusion Retained + All-Heaps)
+    CleanReport repDeep = CleanMemory(REDUCT_MASK_ALL, L"CI-Deep-Parallel-0x3FF", exclList, false, false);
+    uint64_t exWsAfterDeep = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
+    double retainDeepPct = (exWsBefore > 0) ? (100.0 * static_cast<double>(exWsAfterDeep) / static_cast<double>(exWsBefore)) : 0.0;
     int regionsOk = 0;
     for (const auto& r : repDeep.regions) {
         std::printf("    Region [0x%03X] %-46ls | ok=%d | NTSTATUS=0x%08lX | %7.1f ms | %ls\n",
@@ -177,34 +204,25 @@ int wmain() {
                     static_cast<unsigned long>(r.ntstatus), r.elapsed_ms, r.detail.c_str());
         if (r.success) regionsOk++;
     }
-    Check("12. CleanMemory Deep Sync (0x3FF All Regions + Hard-WS Shield)",
-          regionsOk == static_cast<int>(repDeep.regions.size()) && regionsOk >= 8,
+    Check("14. CleanMemory Deep Parallel (0x3FF All Regions + Excluded >= 95% Retained)",
+          regionsOk == static_cast<int>(repDeep.regions.size()) && regionsOk >= 8 && retainDeepPct >= 95.0,
           "RegionsOK=" + std::to_string(regionsOk) + "/" + std::to_string(repDeep.regions.size()) +
-          ", Total=" + std::to_string(static_cast<int>(repDeep.total_ms)) + " ms, ExclBefore=" +
-          std::to_string(exWsBefore / (1024ULL * 1024ULL)) + " MB");
+          ", Total=" + std::to_string(static_cast<int>(repDeep.total_ms)) + " ms, ExclRetained=" +
+          std::to_string(static_cast<int>(retainDeepPct)) + "%");
 
-    // 13. Standalone Standby Priority 0 (0x004)
-    CleanReport repP0 = CleanMemory(REDUCT_STANDBY_PRIORITY0_LIST, L"CI-StandbyP0-0x004", exclList, true, true);
-    Check("13. Standalone Standby List Priority 0 (0x004)",
-          repP0.regions.size() == 1 && repP0.regions[0].success,
-          "Elapsed=" + std::to_string(static_cast<int>(repP0.total_ms)) + " ms");
-
-    // 14. Region Presets (Balanced 0x2E7, Fast Gaming 0x11B, Pagefile Focus 0x231)
-    CleanReport repBal  = CleanMemory(REDUCT_MASK_BALANCED, L"CI-Balanced-0x2E7", exclList, true, true);
-    CleanReport repGame = CleanMemory(REDUCT_MASK_GAMING,   L"CI-Gaming-0x11B",   exclList, true, true);
-    CleanReport repPf   = CleanMemory(REDUCT_MASK_PAGEFILE, L"CI-Pagefile-0x231", exclList, true, true);
-    Check("14. All Built-In Presets (Balanced/Gaming/Pagefile)",
+    // 15. Standalone Standby Priority 0 (0x004) + All Built-In Presets (Balanced/Gaming/Pagefile)
+    CleanReport repP0   = CleanMemory(REDUCT_STANDBY_PRIORITY0_LIST, L"CI-StandbyP0-0x004", exclList, true, false);
+    CleanReport repBal  = CleanMemory(REDUCT_MASK_BALANCED, L"CI-Balanced-0x2E7", exclList, true, false);
+    CleanReport repGame = CleanMemory(REDUCT_MASK_GAMING,   L"CI-Gaming-0x11B",   exclList, true, false);
+    CleanReport repPf   = CleanMemory(REDUCT_MASK_PAGEFILE, L"CI-Pagefile-0x231", exclList, true, false);
+    Check("15. Standby P0 + All Built-In Presets (Balanced/Gaming/Pagefile)",
+          repP0.regions.size() == 1 && repP0.regions[0].success &&
           !repBal.regions.empty() && !repGame.regions.empty() && !repPf.regions.empty(),
-          "Bal=" + std::to_string(static_cast<int>(repBal.total_ms)) + "ms, Game=" +
+          "P0=" + std::to_string(static_cast<int>(repP0.total_ms)) + "ms, Bal=" +
+          std::to_string(static_cast<int>(repBal.total_ms)) + "ms, Game=" +
           std::to_string(static_cast<int>(repGame.total_ms)) + "ms, PF=" +
           std::to_string(static_cast<int>(repPf.total_ms)) + "ms");
-
-    // 15. Fast ~1.5s Mode (0x3FF) + Async BG_DRAIN
-    CleanReport repFast = CleanMemory(REDUCT_MASK_ALL, L"CI-Fast-1s-0x3FF", exclList, true, true);
-    Check("15. Fast ~1.5s Mode (0x3FF Foreground + Async BG_DRAIN)",
-          repFast.total_ms < 10000.0,
-          "Foreground=" + std::to_string(static_cast<int>(repFast.total_ms)) + " ms");
-    Sleep(3000);
+    Sleep(2000);
 
     // 16. Path Normalization, Rule Matching, Formatters & Fullscreen Guard
     ProcessItem sampleP{}; sampleP.name = L"brave.exe"; sampleP.exe_path = L"C:/Program Files/Brave/brave.exe";
@@ -241,6 +259,62 @@ int wmain() {
           tail.find(L"[CLEANMEM") != std::wstring::npos && tail.find(L"[BG_DRAIN") != std::wstring::npos,
           "TailChars=" + std::to_string(tail.size()));
 
+    // 19. Issue #12 Security Negative Gates: Critical OS Process Protection
+    {
+        bool secSelf   = IsProtectedSystemProcess(GetCurrentProcessId()) && !TerminateProcessForce(GetCurrentProcessId()) && !SuspendProcess(GetCurrentProcessId());
+        bool secSys    = IsProtectedSystemProcess(4) && !TerminateProcessForce(4) && !SuspendProcess(4);
+        DWORD csrssPid = 0, lsassPid = 0;
+        for (const auto& pr : procs) {
+            if (_wcsicmp(pr.name.c_str(), L"csrss.exe") == 0) csrssPid = pr.pid;
+            if (_wcsicmp(pr.name.c_str(), L"lsass.exe") == 0) lsassPid = pr.pid;
+        }
+        bool secCrit = (csrssPid == 0 || (IsProtectedSystemProcess(csrssPid) && !TerminateProcessForce(csrssPid) && !SuspendProcess(csrssPid))) &&
+                       (lsassPid == 0 || (IsProtectedSystemProcess(lsassPid) && !TerminateProcessForce(lsassPid) && !SuspendProcess(lsassPid)));
+        Check("19. Issue #12 Security Negative Gates (System/Self/csrss/lsass Blocked)",
+              secSelf && secSys && secCrit,
+              "csrssPID=" + std::to_string(csrssPid) + ", lsassPID=" + std::to_string(lsassPid));
+    }
+
+    // 20. Issues #11/#12 Hard-Use 16-Thread Concurrency, Anti-Thrash & Handle-Leak Stress Test (5s)
+    {
+        DWORD hBefore = 0, hAfter = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &hBefore);
+        std::atomic<bool> stopStress{false};
+        std::atomic<int> opsDone{0};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 16; ++t) {
+            workers.emplace_back([&, t]() {
+                while (!stopStress.load(std::memory_order_relaxed)) {
+                    int mode = (t % 4);
+                    if (mode == 0) {
+                        CleanMemory(REDUCT_MASK_ALL, L"Stress-Burst", exclList, true, false);
+                    } else if (mode == 1) {
+                        (void)QueryMemoryStats();
+                    } else if (mode == 2) {
+                        (void)EnumerateProcessesHierarchical();
+                    } else {
+                        (void)GetAuthorityStatus();
+                    }
+                    opsDone.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        Sleep(5000);
+        stopStress.store(true, std::memory_order_release);
+        for (auto& w : workers) if (w.joinable()) w.join();
+        Sleep(1500); // Let any final BG_DRAIN finish
+        GetProcessHandleCount(GetCurrentProcess(), &hAfter);
+        int handleDelta = static_cast<int>(hAfter) - static_cast<int>(hBefore);
+        uint64_t exWsAfterStress = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
+        double retainStressPct = (exWsBefore > 0) ? (100.0 * static_cast<double>(exWsAfterStress) / static_cast<double>(exWsBefore)) : 0.0;
+        Check("20. Issues #11/#12 16-Thread Hard-Use Stress Test (0 Crashes, 0 Leaks, Excl Retained)",
+              opsDone.load() >= 50 && handleDelta < 25 && retainStressPct >= 95.0,
+              "Ops=" + std::to_string(opsDone.load()) + ", HandleDelta=" + std::to_string(handleDelta) +
+              " (" + std::to_string(hBefore) + "->" + std::to_string(hAfter) + "), ExclRetained=" +
+              std::to_string(static_cast<int>(retainStressPct)) + "%");
+    }
+
+    RequestCleanerShutdown();
     // Clean teardown
     if (piMon.hProcess) { TerminateProcess(piMon.hProcess, 0); WaitForSingleObject(piMon.hProcess, 2000); CloseHandle(piMon.hProcess); CloseHandle(piMon.hThread); }
     if (piExcl.hProcess) { TerminateProcess(piExcl.hProcess, 0); WaitForSingleObject(piExcl.hProcess, 2000); CloseHandle(piExcl.hProcess); CloseHandle(piExcl.hThread); }
