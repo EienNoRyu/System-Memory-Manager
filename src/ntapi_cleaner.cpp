@@ -17,6 +17,7 @@
 #include <atomic>
 #include <thread>
 #include <mutex>
+#include <memory>
 #include <cstring>
 
 namespace smm {
@@ -355,25 +356,30 @@ int ParallelTrimProcesses(std::vector<PidEntry>& entries, int& failed_out) {
     // v9.1.0 Anti-Stutter Pacing: 4-8 low-priority background workers prevent PFN-lock & CPU starvation of games/recorders
     int maxWorkers = std::clamp(static_cast<int>(hw > 0 ? hw : 4), 4, 8);
     constexpr int kMaxWorkersCap = 8;
-    const bool traceMetrics = (GetActiveLogLevel() == LogLevel::TRACE);
-    std::atomic<size_t> next_idx{0};
-    std::atomic<int> trimmed{0};
-    std::atomic<int> failed{0};
-
-    struct WorkCtx {
-        std::vector<PidEntry>* entries;
-        std::atomic<size_t>* next_idx;
-        std::atomic<int>* trimmed;
-        std::atomic<int>* failed;
-        bool traceMetrics;
-    } ctx{ &entries, &next_idx, &trimmed, &failed, traceMetrics };
+    const bool traceMetrics = (GetActiveLogLevel() ==     struct WorkCtx {
+        std::vector<PidEntry> entries;
+        std::atomic<size_t> next_idx{0};
+        std::atomic<int> trimmed{0};
+        std::atomic<int> failed{0};
+        std::atomic<bool> cancel{false};
+        bool traceMetrics = false;
+    };
+    auto ctx = std::make_shared<WorkCtx>();
+    ctx->entries = entries;
+    ctx->traceMetrics = traceMetrics;
 
     HANDLE threads[kMaxWorkersCap] = {};
-    int active = std::min(maxWorkers, static_cast<int>(entries.size()));
+    int active = std::min(maxWorkers, static_cast<int>(ctx->entries.size()));
     for (int t = 0; t < active; ++t) {
+        auto* holder = new std::shared_ptr<WorkCtx>(ctx);
         threads[t] = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+            std::shared_ptr<WorkCtx> c;
+            {
+                auto* h = static_cast<std::shared_ptr<WorkCtx>*>(p);
+                c = *h;
+                delete h;
+            }
             try {
-                auto* c = static_cast<WorkCtx*>(p);
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 ScopedThreadAuthority auth;
                 const DWORD access = c->traceMetrics
@@ -381,14 +387,14 @@ int ParallelTrimProcesses(std::vector<PidEntry>& entries, int& failed_out) {
                     : PROCESS_SET_QUOTA;
                 size_t localCount = 0;
                 for (;;) {
-                    if (g_cleaner_shutdown.load(std::memory_order_relaxed)) break;
-                    size_t i = c->next_idx->fetch_add(1, std::memory_order_relaxed);
-                    if (i >= c->entries->size()) break;
+                    if (g_cleaner_shutdown.load(std::memory_order_relaxed) || c->cancel.load(std::memory_order_relaxed)) break;
+                    size_t i = c->next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= c->entries.size()) break;
                     if ((++localCount & 0x0F) == 0) SwitchToThread();
-                    auto& e = (*c->entries)[i];
+                    auto& e = c->entries[i];
                     HANDLE hP = OpenProcess(access, FALSE, e.pid);
                     if (!hP) hP = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, FALSE, e.pid);
-                    if (!hP) { c->failed->fetch_add(1, std::memory_order_relaxed); continue; }
+                    if (!hP) { c->failed.fetch_add(1, std::memory_order_relaxed); continue; }
                     if (c->traceMetrics) {
                         PROCESS_MEMORY_COUNTERS pmc0{};
                         if (GetProcessMemoryInfo(hP, &pmc0, sizeof(pmc0))) e.ws_before = pmc0.WorkingSetSize;
@@ -402,21 +408,25 @@ int ParallelTrimProcesses(std::vector<PidEntry>& entries, int& failed_out) {
                     }
                     e.ok = ok;
                     CloseHandle(hP);
-                    if (ok) c->trimmed->fetch_add(1, std::memory_order_relaxed);
-                    else    c->failed->fetch_add(1, std::memory_order_relaxed);
+                    if (ok) c->trimmed.fetch_add(1, std::memory_order_relaxed);
+                    else    c->failed.fetch_add(1, std::memory_order_relaxed);
                 }
-
             } catch (...) {}
             return 0;
-        }, &ctx, 0, nullptr);
+        }, holder, 0, nullptr);
+        if (!threads[t]) delete holder;
     }
+    bool allDone = true;
     for (int t = 0; t < active; ++t) {
         if (threads[t]) {
-            WaitForSingleObject(threads[t], INFINITE);
+            if (WaitForSingleObject(threads[t], 2500) != WAIT_OBJECT_0) allDone = false;
             CloseHandle(threads[t]);
         }
     }
-    failed_out = failed.load();
+    ctx->cancel.store(true, std::memory_order_relaxed);
+    if (allDone) entries = ctx->entries;
+    failed_out = ctx->failed.load();
+    auto& trimmed = ctx->trimmed;t = failed.load();
     double ms = ElapsedMs(t0);
 
     // Log Top-5 biggest freed & Top-5 largest remaining working sets at TRACE level

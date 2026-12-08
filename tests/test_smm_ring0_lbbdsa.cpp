@@ -195,9 +195,10 @@ int wmain() {
           "MaxForeground=" + std::to_string(static_cast<int>(maxFastMs)) + " ms (vs 3275 ms in v8.9.1)");
 
     // 14. Issue #10 Verification: Deep Parallel CleanMemory (0x3FF — All Regions + Exclusion Retained + All-Heaps)
+    uint64_t exWsBeforeDeep = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
     CleanReport repDeep = CleanMemory(REDUCT_MASK_ALL, L"CI-Deep-Parallel-0x3FF", exclList, false, false);
     uint64_t exWsAfterDeep = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
-    double retainDeepPct = (exWsBefore > 0) ? (100.0 * static_cast<double>(exWsAfterDeep) / static_cast<double>(exWsBefore)) : 0.0;
+    double retainDeepPct = (exWsBeforeDeep > 0) ? (100.0 * static_cast<double>(exWsAfterDeep) / static_cast<double>(exWsBeforeDeep)) : 0.0;
     int regionsOk = 0;
     for (const auto& r : repDeep.regions) {
         std::printf("    Region [0x%03X] %-46ls | ok=%d | NTSTATUS=0x%08lX | %7.1f ms | %ls\n",
@@ -307,7 +308,7 @@ int wmain() {
         GetProcessHandleCount(GetCurrentProcess(), &hAfter);
         int handleDelta = static_cast<int>(hAfter) - static_cast<int>(hBefore);
         uint64_t exWsAfterStress = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
-        double retainStressPct = (exWsBefore > 0) ? (100.0 * static_cast<double>(exWsAfterStress) / static_cast<double>(exWsBefore)) : 0.0;
+        double retainStressPct = (exWsAfterDeep > 0) ? (100.0 * static_cast<double>(exWsAfterStress) / static_cast<double>(exWsAfterDeep)) : 0.0;
         Check("20. Issues #11/#12 16-Thread Hard-Use Stress Test (0 Crashes, 0 Leaks, Excl Retained)",
               opsDone.load() >= 50 && handleDelta < 25 && retainStressPct >= 95.0,
               "Ops=" + std::to_string(opsDone.load()) + ", HandleDelta=" + std::to_string(handleDelta) +
