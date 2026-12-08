@@ -356,7 +356,8 @@ int ParallelTrimProcesses(std::vector<PidEntry>& entries, int& failed_out) {
     // v9.1.0 Anti-Stutter Pacing: 4-8 low-priority background workers prevent PFN-lock & CPU starvation of games/recorders
     int maxWorkers = std::clamp(static_cast<int>(hw > 0 ? hw : 4), 4, 8);
     constexpr int kMaxWorkersCap = 8;
-    const bool traceMetrics = (GetActiveLogLevel() ==     struct WorkCtx {
+    const bool traceMetrics = (GetActiveLogLevel() == LogLevel::TRACE);
+    struct WorkCtx {
         std::vector<PidEntry> entries;
         std::atomic<size_t> next_idx{0};
         std::atomic<int> trimmed{0};
@@ -426,7 +427,7 @@ int ParallelTrimProcesses(std::vector<PidEntry>& entries, int& failed_out) {
     ctx->cancel.store(true, std::memory_order_relaxed);
     if (allDone) entries = ctx->entries;
     failed_out = ctx->failed.load();
-    auto& trimmed = ctx->trimmed;t = failed.load();
+    auto& trimmed = ctx->trimmed;
     double ms = ElapsedMs(t0);
 
     // Log Top-5 biggest freed & Top-5 largest remaining working sets at TRACE level
