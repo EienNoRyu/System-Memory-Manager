@@ -150,9 +150,8 @@ constexpr int IDC_CHK_AUTH_STARTUP  = 1631;
 constexpr int IDC_CHK_SKIP_FULLSCR  = 1632;
 constexpr int IDC_CHK_GLOBAL_HOTKEY = 1633;
 constexpr int IDC_CHK_FORCE_RING0_WS   = IDC_CHK_GLOBAL_HOTKEY + 1;
-constexpr int IDC_COMBO_HOTKEY_MOD     = 1635;
-constexpr int IDC_COMBO_HOTKEY_KEY     = 1636;
-constexpr int IDC_BTN_APPLY_HOTKEY     = 1637;
+constexpr int IDC_BTN_RECORD_HOTKEY    = 1635;
+constexpr int IDC_BTN_RESET_HOTKEY     = 1636;
 
 constexpr int IDC_BTN_OPEN_ROOT           = 1640;
 constexpr int IDC_BTN_SAVE_SETTINGS       = 1641;
@@ -168,7 +167,7 @@ constexpr int IDC_BTN_LOG_CLEAR     = 1705;
 constexpr int IDC_BTN_LOG_FOLDER    = 1706;
 constexpr int IDC_EDIT_LOGS         = 1707;
 
-// Tab 7: Kernel Pool & Handle Leak Hunter + Apex Toolkit (v9.3.0)
+// Tab 7: Kernel Pool & Handle Leak Hunter + Apex Toolkit (v9.4.0)
 constexpr int IDC_BTN_LEAK_SCAN        = 1801;
 constexpr int IDC_BTN_LEAK_RESET       = 1802;
 constexpr int IDC_BTN_LEAK_RESTART     = 1803;
@@ -182,6 +181,11 @@ constexpr int IDC_BTN_LEAK_RESTART_SVC   = 1810;
 constexpr int IDC_BTN_LEAK_SORT          = 1811;
 constexpr int IDC_BTN_LEAK_TERMINATE     = 1812;
 constexpr int IDC_BTN_LEAK_BATCH_RESTART = 1813;
+constexpr int IDC_EDIT_LEAK_TARGET_GB    = 1814;
+constexpr int IDC_BTN_LEAK_PLAN          = 1815;
+constexpr int IDC_BTN_LEAK_PRESET_75     = 1816;
+constexpr int IDC_BTN_LEAK_PRESET_80     = 1817;
+constexpr int IDC_BTN_LEAK_EXEC_PLAN     = 1818;
 
 // Context Menus
 constexpr int IDM_TRAY_SHOW         = 2001;
@@ -421,9 +425,10 @@ struct AppState {
     HWND chkAuthStartup  = nullptr;
     HWND chkSkipFullscr  = nullptr;
     HWND chkGlobalHotkey = nullptr;
-    HWND comboHotkeyMod  = nullptr;
-    HWND comboHotkeyKey  = nullptr;
-    HWND btnApplyHotkey  = nullptr;
+    HWND btnRecordHotkey = nullptr;
+    HWND btnResetHotkey  = nullptr;
+    bool hotkey_recording = false;
+    uint32_t hotkey_live_mods = 0;
 
     HWND btnOpenRoot         = nullptr;
     HWND btnSaveSettings     = nullptr;
@@ -451,9 +456,16 @@ struct AppState {
     HWND btnLeakCloseHnd     = nullptr;
     HWND btnLeakTrimCache    = nullptr;
     HWND chkLeakWatchdog     = nullptr;
+    HWND editLeakTargetGb    = nullptr;
+    HWND btnLeakPlan         = nullptr;
+    HWND btnLeakPreset75     = nullptr;
+    HWND btnLeakPreset80     = nullptr;
+    HWND btnLeakExecPlan     = nullptr;
     HWND listLeakProcs       = nullptr;
     HWND listLeakPools       = nullptr;
     KernelLeakSnapshot leak_snap{};
+    TargetReclaimPlan  leak_plan{};
+    bool  leak_plan_active   = false;
     bool  leak_sort_by_phys_ram    = true;
     RECT  leak_bar_rects[6]        = {};
     DWORD leak_bar_pids[6]         = {};
@@ -675,7 +687,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v9.3.0 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v9.4.0 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -701,16 +713,69 @@ std::wstring FormatHotkeyLabel(uint32_t mods, uint32_t vk) {
     if (mods & MOD_ALT)     s += L"Alt+";
     if (mods & MOD_SHIFT)   s += L"Shift+";
     if (mods & MOD_WIN)     s += L"Win+";
-    if (vk >= VK_F1 && vk <= VK_F12) {
+    if (vk >= VK_F1 && vk <= VK_F24) {
         s += L"F" + std::to_wstring(vk - VK_F1 + 1);
     } else if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
         s += static_cast<wchar_t>(vk);
-    } else if (vk == VK_HOME)   s += L"Home";
-    else if (vk == VK_END)      s += L"End";
-    else if (vk == VK_INSERT)   s += L"Insert";
-    else if (vk == VK_DELETE)   s += L"Delete";
-    else s += L"VK_" + std::to_wstring(vk);
+    } else if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        s += L"Num" + std::to_wstring(vk - VK_NUMPAD0);
+    } else if (vk == VK_MULTIPLY) s += L"Num*";
+    else if (vk == VK_ADD)        s += L"Num+";
+    else if (vk == VK_SUBTRACT)   s += L"Num-";
+    else if (vk == VK_DECIMAL)    s += L"Num.";
+    else if (vk == VK_DIVIDE)     s += L"Num/";
+    else if (vk == VK_SPACE)      s += L"Space";
+    else if (vk == VK_TAB)        s += L"Tab";
+    else if (vk == VK_RETURN)     s += L"Enter";
+    else if (vk == VK_BACK)       s += L"Backspace";
+    else if (vk == VK_HOME)       s += L"Home";
+    else if (vk == VK_END)        s += L"End";
+    else if (vk == VK_PRIOR)      s += L"PgUp";
+    else if (vk == VK_NEXT)       s += L"PgDn";
+    else if (vk == VK_INSERT)     s += L"Insert";
+    else if (vk == VK_DELETE)     s += L"Delete";
+    else if (vk == VK_UP)         s += L"Up";
+    else if (vk == VK_DOWN)       s += L"Down";
+    else if (vk == VK_LEFT)       s += L"Left";
+    else if (vk == VK_RIGHT)      s += L"Right";
+    else if (vk == VK_PAUSE)      s += L"Pause";
+    else if (vk == VK_SNAPSHOT)   s += L"PrtSc";
+    else {
+        UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        wchar_t kn[64] = {};
+        if (sc != 0 && GetKeyNameTextW(static_cast<LONG>(sc << 16), kn, 63) > 0) {
+            s += kn;
+        } else {
+            s += L"VK_" + std::to_wstring(vk);
+        }
+    }
     return s;
+}
+
+static bool IsModifierVk(UINT vk) {
+    return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+           vk == VK_MENU    || vk == VK_LMENU    || vk == VK_RMENU    ||
+           vk == VK_SHIFT   || vk == VK_LSHIFT   || vk == VK_RSHIFT   ||
+           vk == VK_LWIN    || vk == VK_RWIN;
+}
+
+static uint32_t QueryCurrentModifierMask() {
+    uint32_t m = 0;
+    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_CONTROL) & 0x8000)) m |= MOD_CONTROL;
+    if ((GetAsyncKeyState(VK_MENU)    & 0x8000) || (GetKeyState(VK_MENU)    & 0x8000)) m |= MOD_ALT;
+    if ((GetAsyncKeyState(VK_SHIFT)   & 0x8000) || (GetKeyState(VK_SHIFT)   & 0x8000)) m |= MOD_SHIFT;
+    if ((GetAsyncKeyState(VK_LWIN)    & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000) ||
+        (GetKeyState(VK_LWIN) & 0x8000)         || (GetKeyState(VK_RWIN) & 0x8000))     m |= MOD_WIN;
+    return m;
+}
+
+static std::wstring FormatLiveModifierPreview(uint32_t mods) {
+    std::wstring s;
+    if (mods & MOD_CONTROL) s += L"Ctrl+";
+    if (mods & MOD_ALT)     s += L"Alt+";
+    if (mods & MOD_SHIFT)   s += L"Shift+";
+    if (mods & MOD_WIN)     s += L"Win+";
+    return s.empty() ? L"Press any key combo... (Esc cancel)" : (s + L"...");
 }
 
 bool SyncGlobalHotkey(HWND hwnd) {
@@ -723,9 +788,85 @@ bool SyncGlobalHotkey(HWND hwnd) {
     return ok != FALSE;
 }
 
+void UpdateHotkeyRecorderUI() {
+    if (!g.btnRecordHotkey) return;
+    if (g.hotkey_recording) {
+        std::wstring cap = FormatLiveModifierPreview(g.hotkey_live_mods);
+        SetWindowTextW(g.btnRecordHotkey, cap.c_str());
+    } else {
+        std::wstring cap = L"Record: " + FormatHotkeyLabel(g.cfg.global_hotkey_mods, g.cfg.global_hotkey_vk);
+        SetWindowTextW(g.btnRecordHotkey, cap.c_str());
+    }
+    InvalidateRect(g.btnRecordHotkey, nullptr, FALSE);
+    if (g.chkGlobalHotkey) InvalidateRect(g.chkGlobalHotkey, nullptr, FALSE);
+    if (g.hwnd) {
+        RECT rc{}; GetClientRect(g.hwnd, &rc);
+        RECT bot{ 0, rc.bottom - 26, rc.right, rc.bottom };
+        InvalidateRect(g.hwnd, &bot, FALSE);
+    }
+}
+
+void CancelHotkeyRecording(HWND hwnd, bool showToast = false) {
+    if (!g.hotkey_recording) return;
+    g.hotkey_recording = false;
+    g.hotkey_live_mods = 0;
+    SyncGlobalHotkey(hwnd);
+    UpdateHotkeyRecorderUI();
+    if (showToast) {
+        g.status_toast = L"Hotkey recording cancelled (kept " +
+                         FormatHotkeyLabel(g.cfg.global_hotkey_mods, g.cfg.global_hotkey_vk) + L").";
+    }
+}
+
+void HandleHotkeyRecordKey(HWND hwnd, UINT msg, UINT vk) {
+    if (!g.hotkey_recording) return;
+    if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+        g.hotkey_live_mods = QueryCurrentModifierMask();
+        UpdateHotkeyRecorderUI();
+        return;
+    }
+    if (vk == VK_ESCAPE) {
+        CancelHotkeyRecording(hwnd, true);
+        return;
+    }
+    if (IsModifierVk(vk)) {
+        g.hotkey_live_mods = QueryCurrentModifierMask();
+        if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) g.hotkey_live_mods |= MOD_CONTROL;
+        if (vk == VK_MENU    || vk == VK_LMENU    || vk == VK_RMENU)    g.hotkey_live_mods |= MOD_ALT;
+        if (vk == VK_SHIFT   || vk == VK_LSHIFT   || vk == VK_RSHIFT)   g.hotkey_live_mods |= MOD_SHIFT;
+        if (vk == VK_LWIN    || vk == VK_RWIN)                          g.hotkey_live_mods |= MOD_WIN;
+        UpdateHotkeyRecorderUI();
+        return;
+    }
+    uint32_t mods = QueryCurrentModifierMask() | g.hotkey_live_mods;
+    bool allowBare = (vk >= VK_F1 && vk <= VK_F24) || (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) ||
+                     vk == VK_PAUSE || vk == VK_SNAPSHOT || vk == VK_INSERT;
+    if (mods == 0 && !allowBare) {
+        g.status_toast = L"Hold a modifier (Ctrl/Alt/Shift/Win) or press F1-F24 / Numpad key.";
+        UpdateHotkeyRecorderUI();
+        return;
+    }
+    uint32_t prevMod = g.cfg.global_hotkey_mods;
+    uint32_t prevVk  = g.cfg.global_hotkey_vk;
+    g.hotkey_recording = false;
+    g.hotkey_live_mods = 0;
+    g.cfg.global_hotkey_mods = mods;
+    g.cfg.global_hotkey_vk   = static_cast<uint32_t>(vk);
+    if (SyncGlobalHotkey(hwnd)) {
+        SaveAppConfig(g.cfg);
+        g.status_toast = L"Macro Hotkey recorded: " + FormatHotkeyLabel(mods, vk) + L" (saved & active).";
+    } else {
+        g.cfg.global_hotkey_mods = prevMod;
+        g.cfg.global_hotkey_vk   = prevVk;
+        SyncGlobalHotkey(hwnd);
+        g.status_toast = L"Hotkey " + FormatHotkeyLabel(mods, vk) + L" is already reserved by Windows/another app!";
+    }
+    UpdateHotkeyRecorderUI();
+}
+
 void RefreshLeakHunterUI() {
     if (!g.listLeakProcs || !g.listLeakPools) return;
-    g.leak_snap = QueryKernelLeakSnapshot(60, 60, g.leak_sort_by_phys_ram);
+    g.leak_snap = QueryKernelLeakSnapshot(120, 60, g.leak_sort_by_phys_ram);
 
     SendMessageW(g.listLeakProcs, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(g.listLeakProcs);
@@ -789,7 +930,34 @@ void RefreshLeakHunterUI() {
     SendMessageW(g.listLeakPools, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g.listLeakPools, nullptr, FALSE);
     if (g.hwnd && g.active_tab == 7) {
-        RECT rG{ 14, 190, 4000, 336 };
+        RECT rG{ 14, 182, 4000, 362 };
+        InvalidateRect(g.hwnd, &rG, FALSE);
+    }
+}
+
+void ApplyLeakTargetPlan(double targetGb) {
+    RefreshLeakHunterUI();
+    double totalGb = static_cast<double>(g.leak_snap.phys_total_bytes) / (1024.0 * 1024.0 * 1024.0);
+    if (totalGb < 1.0) totalGb = 16.0;
+    targetGb = std::clamp(targetGb, 0.5, totalGb);
+    uint64_t targetBytes = static_cast<uint64_t>(targetGb * 1024.0 * 1024.0 * 1024.0);
+    g.leak_plan = PlanTargetFreeRamReclaim(g.leak_snap, targetBytes);
+    g.leak_plan_active = true;
+    std::unordered_set<DWORD> recPids;
+    for (const auto& r : g.leak_plan.recommended_targets) recPids.insert(r.pid);
+    int firstIdx = -1;
+    if (g.listLeakProcs) {
+        int cnt = ListView_GetItemCount(g.listLeakProcs);
+        for (int i = 0; i < cnt && static_cast<size_t>(i) < g.leak_snap.top_handle_procs.size(); ++i) {
+            bool rec = recPids.count(g.leak_snap.top_handle_procs[static_cast<size_t>(i)].pid) > 0;
+            ListView_SetCheckState(g.listLeakProcs, i, rec ? TRUE : FALSE);
+            if (rec && firstIdx < 0) firstIdx = i;
+        }
+        if (firstIdx >= 0) ListView_EnsureVisible(g.listLeakProcs, firstIdx, FALSE);
+        InvalidateRect(g.listLeakProcs, nullptr, FALSE);
+    }
+    if (g.hwnd && g.active_tab == 7) {
+        RECT rG{ 14, 182, 4000, 362 };
         InvalidateRect(g.hwnd, &rG, FALSE);
     }
 }
@@ -1919,7 +2087,8 @@ void SwitchTab(int tab) {
     sw(g.chkPhysThresh, tab == 5); sw(g.editThreshold, tab == 5); sw(g.chkVirtThresh, tab == 5);
     sw(g.editVirtThresh, tab == 5); sw(g.comboRefreshRate, tab == 5); sw(g.chkFast1s, tab == 5); sw(g.chkAuthStartup, tab == 5);
     sw(g.chkSkipFullscr, tab == 5); sw(g.chkGlobalHotkey, tab == 5); sw(g.chkForceRing0Ws, tab == 5);
-    sw(g.comboHotkeyMod, tab == 5); sw(g.comboHotkeyKey, tab == 5); sw(g.btnApplyHotkey, tab == 5);
+    if (tab != 5 && g.hotkey_recording && g.hwnd) CancelHotkeyRecording(g.hwnd, false);
+    sw(g.btnRecordHotkey, tab == 5); sw(g.btnResetHotkey, tab == 5);
     sw(g.chkWorkloadProfiles, tab == 5); sw(g.chkCompGovernor, tab == 5);
     sw(g.btnOpenRoot, tab == 5); sw(g.btnSaveSettings, tab == 5);
 
@@ -1931,8 +2100,17 @@ void SwitchTab(int tab) {
     sw(g.btnLeakBatchRestart, tab == 7); sw(g.btnLeakTerminate, tab == 7);
     sw(g.btnLeakRestartSvc, tab == 7); sw(g.btnLeakHandles, tab == 7); sw(g.btnLeakCloseHnd, tab == 7);
     sw(g.btnLeakTrimCache, tab == 7); sw(g.chkLeakWatchdog, tab == 7);
+    sw(g.editLeakTargetGb, tab == 7); sw(g.btnLeakPlan, tab == 7);
+    sw(g.btnLeakPreset75, tab == 7); sw(g.btnLeakPreset80, tab == 7); sw(g.btnLeakExecPlan, tab == 7);
     sw(g.listLeakProcs, tab == 7); sw(g.listLeakPools, tab == 7);
-    if (tab == 7) RefreshLeakHunterUI();
+    if (tab == 7) {
+        RefreshLeakHunterUI();
+        if (g.editLeakTargetGb && GetWindowTextLengthW(g.editLeakTargetGb) == 0 && g.leak_snap.phys_total_bytes > 0) {
+            double defGb = (static_cast<double>(g.leak_snap.phys_total_bytes) * 0.75) / (1024.0 * 1024.0 * 1024.0);
+            wchar_t b[32] = {}; swprintf(b, 31, L"%.1f", defGb);
+            SetWindowTextW(g.editLeakTargetGb, b);
+        }
+    }
 
     RedrawWindow(g.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
@@ -2145,7 +2323,9 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
                         id == IDC_BTN_PRESET_PF || id == IDC_BTN_PRESET_NONE || id == IDC_BTN_RUN_CLEAN ||
                         id == IDC_BTN_MON_SELALL || id == IDC_BTN_MON_CLEAR || id == IDC_BTN_MON_REMOVE || id == IDC_BTN_MON_CLEAN_NOW ||
                         id == IDC_BTN_PURGE_P0 || id == IDC_BTN_PURGE_SBALL ||
-                        id == IDC_BTN_REGTAB_ALL || id == IDC_BTN_REGTAB_MON || id == IDC_BTN_REGTAB_AUTO);
+                        id == IDC_BTN_REGTAB_ALL || id == IDC_BTN_REGTAB_MON || id == IDC_BTN_REGTAB_AUTO ||
+                        id == IDC_BTN_RECORD_HOTKEY || id == IDC_BTN_RESET_HOTKEY ||
+                        id == IDC_BTN_LEAK_PLAN || id == IDC_BTN_LEAK_PRESET_75 || id == IDC_BTN_LEAK_PRESET_80 || id == IDC_BTN_LEAK_EXEC_PLAN);
         HBRUSH hBg = CreateSolidBrush(inPanel ? COL_PANEL : COL_ROOT);
         FillRect(mem, &lr, hBg); DeleteObject(hBg);
 
@@ -2166,13 +2346,16 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
         } else if (id == IDC_BTN_PERF_LOGICAL) {
             bool active = g.perf_logical_grid;
             fill = active ? COL_BLUE : COL_BTN; border = active ? COL_BLUE_LT : COL_BORDER; fg = RGB(255,255,255);
-        } else if (id == IDC_BTN_QUICK_CLEAN || id == IDC_BTN_RUN_CLEAN || id == IDC_BTN_SAVE_SETTINGS) {
+        } else if (id == IDC_BTN_RECORD_HOTKEY) {
+            if (g.hotkey_recording) { fill = RGB(180, 68, 16); border = RGB(251, 191, 36); fg = RGB(255,255,255); }
+            else { fill = pressed ? RGB(24, 86, 185) : RGB(30, 58, 110); border = COL_BLUE_LT; fg = RGB(255,255,255); }
+        } else if (id == IDC_BTN_QUICK_CLEAN || id == IDC_BTN_RUN_CLEAN || id == IDC_BTN_SAVE_SETTINGS || id == IDC_BTN_LEAK_EXEC_PLAN) {
             fill = disabled ? COL_BTN : (pressed ? RGB(26, 107, 42) : COL_GREEN); border = disabled ? COL_BORDER : COL_GREEN_LT; fg = RGB(255,255,255);
-        } else if (id == IDC_BTN_PROC_KILL || id == IDC_BTN_EX_CLEARALL) {
+        } else if (id == IDC_BTN_PROC_KILL || id == IDC_BTN_EX_CLEARALL || id == IDC_BTN_LEAK_TERMINATE) {
             fill = pressed ? RGB(165, 34, 34) : COL_RED; border = COL_RED_LT; fg = RGB(255,255,255);
-        } else if (id == IDC_BTN_PROC_RESTART) {
+        } else if (id == IDC_BTN_PROC_RESTART || id == IDC_BTN_LEAK_BATCH_RESTART) {
             fill = pressed ? RGB(12, 74, 96) : RGB(18, 102, 130); border = COL_CYAN; fg = RGB(255,255,255);
-        } else if (id == IDC_BTN_PROC_CLEAN || id == IDC_BTN_MON_ADD || id == IDC_BTN_EX_REMOVE) {
+        } else if (id == IDC_BTN_PROC_CLEAN || id == IDC_BTN_MON_ADD || id == IDC_BTN_EX_REMOVE || id == IDC_BTN_LEAK_PLAN) {
             fill = pressed ? RGB(24, 86, 185) : COL_BLUE; border = COL_BLUE_LT; fg = RGB(255,255,255);
         } else if (id == IDC_BTN_MON_REMOVE) {
             fill = pressed ? RGB(150, 105, 20) : COL_AMBER; border = RGB(245, 185, 66); fg = RGB(255,255,255);
@@ -3042,8 +3225,31 @@ void DrawSettingsCards(HDC hdc, RECT rc) {
 
 
 void DrawLeakHunterGraphs(HDC hdc, RECT rc) {
-    int margin = 14, gTop = 192, gH = 138;
+    int margin = 14;
     int totalW = std::max(600, static_cast<int>(rc.right - 2 * margin));
+
+    // ---- Target Free Physical RAM Reclaim Planner Strip (y = 184..218) ----
+    RECT pBar{ margin, 184, margin + totalW, 218 };
+    DrawRoundBox(hdc, pBar, COL_PANEL, g.leak_plan_active ? COL_GREEN_LT : COL_BORDER, 6, 1);
+    SetBkMode(hdc, TRANSPARENT);
+    HGDIOBJ of0 = SelectObject(hdc, g.hFontBold);
+    SetTextColor(hdc, COL_GREEN_LT);
+    RECT lblR{ margin + 10, 184, margin + 152, 218 };
+    DrawTextW(hdc, L"Target Free RAM (GB):", -1, &lblR, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(hdc, g.hFontSmall);
+    RECT sumR{ margin + 576, 184, margin + totalW - 10, 218 };
+    if (g.leak_plan_active && !g.leak_plan.summary.empty()) {
+        SetTextColor(hdc, g.leak_plan.target_achievable_safely ? COL_GREEN_LT : COL_AMBER);
+        DrawTextW(hdc, g.leak_plan.summary.c_str(), -1, &sumR, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    } else {
+        SetTextColor(hdc, COL_MUTED);
+        std::wstring hint = L"Out of " + FormatBytes(static_cast<int64_t>(g.leak_snap.phys_total_bytes)) +
+                            L" total -> Enter desired free GB (or click 75%/80% Free) to auto-select top aggressors.";
+        DrawTextW(hdc, hint.c_str(), -1, &sumR, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+    SelectObject(hdc, of0);
+
+    int gTop = 224, gH = 134;
     int gap = 8;
     int w1 = (totalW - 2 * gap) * 34 / 100;
     int w2 = (totalW - 2 * gap) * 33 / 100;
@@ -3094,6 +3300,13 @@ void DrawLeakHunterGraphs(HDC hdc, RECT rc) {
             HBRUSH br = CreateSolidBrush(segCols[i]); FillRect(hdc, &sr, br); DeleteObject(br);
             curX += sw;
         }
+    }
+    if (g.leak_plan_active && g.leak_plan.phys_total_bytes > 0 && g.leak_plan.target_free_bytes > 0) {
+        double usedTargetRatio = 1.0 - std::clamp(static_cast<double>(g.leak_plan.target_free_bytes) / static_cast<double>(g.leak_plan.phys_total_bytes), 0.0, 1.0);
+        int markX = barBg.left + 1 + static_cast<int>(usedTargetRatio * barW);
+        markX = std::clamp(markX, static_cast<int>(barBg.left) + 2, static_cast<int>(barBg.right) - 3);
+        RECT mk{ markX - 1, barBg.top - 2, markX + 2, barBg.bottom + 2 };
+        HBRUSH hMk = CreateSolidBrush(RGB(16, 235, 130)); FillRect(hdc, &mk, hMk); DeleteObject(hMk);
     }
     SelectObject(hdc, g.hFontSmall);
     for (int i = 0; i < 7; ++i) {
@@ -3197,7 +3410,7 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v9.3.0", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v9.4.0", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = (rc.right < 1180) ? RECT{ 232, 13, 386, 39 } : RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -3895,11 +4108,11 @@ void LayoutControls(HWND hwnd) {
     place(g.chkFast1s,       c1x, midY + 34, c1w, 22);
     place(g.chkAuthStartup,  c1x, midY + 58, c1w, 22);
     place(g.chkSkipFullscr,  c1x, midY + 82, c1w, 22);
-    int hkChkW = std::max(140, std::min(210, c1w - 255));
-    place(g.chkGlobalHotkey, c1x,                midY + 106, hkChkW, 22);
-    place(g.comboHotkeyMod,  c1x + hkChkW + 6,   midY + 105, 96, 160);
-    place(g.comboHotkeyKey,  c1x + hkChkW + 108, midY + 105, 68, 200);
-    place(g.btnApplyHotkey,  c1x + hkChkW + 182, midY + 104, 72, 24);
+    int hkChkW = std::max(130, std::min(196, c1w - 278));
+    int hkRecW = std::max(160, c1w - hkChkW - 72);
+    place(g.chkGlobalHotkey, c1x,                     midY + 106, hkChkW, 22);
+    place(g.btnRecordHotkey, c1x + hkChkW + 6,        midY + 104, hkRecW, 24);
+    place(g.btnResetHotkey,  c1x + hkChkW + hkRecW + 12, midY + 104, 56, 24);
     place(g.chkForceRing0Ws, c1x, midY + 132, c1w, 22);
 
     place(g.chkWorkloadProfiles, c2x, midY + 112, c2w, 22);
@@ -3917,7 +4130,7 @@ void LayoutControls(HWND hwnd) {
     place(g.btnLogClear,    w - 154, 156, 140, 28);
     place(g.editLogs,       14,      194, w - 28, h - 224);
 
-    // Tab 7: RAM Analyzer & Leak Hunter + Live Graphs + Apex Toolkit (v9.3.0)
+    // Tab 7: RAM Analyzer & Leak Hunter + Live Graphs + Apex Toolkit (v9.4.0)
     int lx = 14;
     auto putT7 = [&](HWND hw, int bw) { place(hw, lx, 156, bw, 28); lx += bw + 4; };
     putT7(g.btnLeakScan,         68);
@@ -3930,9 +4143,14 @@ void LayoutControls(HWND hwnd) {
     putT7(g.btnLeakTrimCache,    86);
     putT7(g.btnLeakReset,        86);
     place(g.chkLeakWatchdog, lx + 4, 159, std::max(130, w - lx - 18), 22);
+    place(g.editLeakTargetGb, 170, 190, 56, 22);
+    place(g.btnLeakPreset75,  232, 189, 68, 24);
+    place(g.btnLeakPreset80,  304, 189, 68, 24);
+    place(g.btnLeakPlan,      378, 189, 98, 24);
+    place(g.btnLeakExecPlan,  480, 189, 98, 24);
     int leakSplit = (w - 36) * 54 / 100;
-    int leakTblY  = 338;
-    int leakTblH  = std::max(160, h - leakTblY - 28);
+    int leakTblY  = 364;
+    int leakTblH  = std::max(150, h - leakTblY - 28);
     place(g.listLeakProcs, 14,                 leakTblY, leakSplit,              leakTblH);
     place(g.listLeakPools, 14 + leakSplit + 8, leakTblY, w - 28 - leakSplit - 8, leakTblH);
 
@@ -4152,38 +4370,9 @@ void CreateUI(HWND hwnd) {
     g.chkAuthStartup  = mkBtn(L"", IDC_CHK_AUTH_STARTUP,  false);
     g.chkSkipFullscr  = mkBtn(L"", IDC_CHK_SKIP_FULLSCR,  false);
     g.chkGlobalHotkey = mkBtn(L"", IDC_CHK_GLOBAL_HOTKEY, false);
-    g.comboHotkeyMod  = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 96, 160, hwnd, reinterpret_cast<HMENU>(IDC_COMBO_HOTKEY_MOD), nullptr, nullptr);
-    const wchar_t* hkMods[] = { L"Ctrl", L"Alt", L"Shift", L"Ctrl+Alt", L"Ctrl+Shift", L"Alt+Shift", L"Win+Alt" };
-    for (const auto* s : hkMods) SendMessageW(g.comboHotkeyMod, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
-    int modIdx = 0;
-    if (g.cfg.global_hotkey_mods == MOD_ALT) modIdx = 1;
-    else if (g.cfg.global_hotkey_mods == MOD_SHIFT) modIdx = 2;
-    else if (g.cfg.global_hotkey_mods == (MOD_CONTROL | MOD_ALT)) modIdx = 3;
-    else if (g.cfg.global_hotkey_mods == (MOD_CONTROL | MOD_SHIFT)) modIdx = 4;
-    else if (g.cfg.global_hotkey_mods == (MOD_ALT | MOD_SHIFT)) modIdx = 5;
-    else if (g.cfg.global_hotkey_mods == (MOD_WIN | MOD_ALT)) modIdx = 6;
-    SendMessageW(g.comboHotkeyMod, CB_SETCURSEL, modIdx, 0);
-
-    g.comboHotkeyKey  = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 68, 200, hwnd, reinterpret_cast<HMENU>(IDC_COMBO_HOTKEY_KEY), nullptr, nullptr);
-    int keyIdx = 0, curIdx = 0;
-    for (int f = 1; f <= 12; ++f, ++curIdx) {
-        std::wstring lbl = L"F" + std::to_wstring(f);
-        SendMessageW(g.comboHotkeyKey, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
-        if (g.cfg.global_hotkey_vk == static_cast<uint32_t>(VK_F1 + f - 1)) keyIdx = curIdx;
-    }
-    for (wchar_t ch = L'A'; ch <= L'Z'; ++ch, ++curIdx) {
-        std::wstring lbl(1, ch);
-        SendMessageW(g.comboHotkeyKey, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
-        if (g.cfg.global_hotkey_vk == static_cast<uint32_t>(ch)) keyIdx = curIdx;
-    }
-    for (wchar_t ch = L'0'; ch <= L'9'; ++ch, ++curIdx) {
-        std::wstring lbl(1, ch);
-        SendMessageW(g.comboHotkeyKey, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
-        if (g.cfg.global_hotkey_vk == static_cast<uint32_t>(ch)) keyIdx = curIdx;
-    }
-    SendMessageW(g.comboHotkeyKey, CB_SETCURSEL, keyIdx, 0);
-    setFont(g.comboHotkeyMod, g.hFontSmall); setFont(g.comboHotkeyKey, g.hFontSmall);
-    g.btnApplyHotkey  = mkBtn(L"Apply", IDC_BTN_APPLY_HOTKEY, false);
+    std::wstring initHkCap = L"Record: " + FormatHotkeyLabel(g.cfg.global_hotkey_mods, g.cfg.global_hotkey_vk);
+    g.btnRecordHotkey = mkBtn(initHkCap.c_str(), IDC_BTN_RECORD_HOTKEY, false);
+    g.btnResetHotkey  = mkBtn(L"Reset", IDC_BTN_RESET_HOTKEY, false);
     g.chkForceRing0Ws = mkBtn(L"", IDC_CHK_FORCE_RING0_WS, false);
     g.chkWorkloadProfiles = mkBtn(L"", IDC_CHK_WORKLOAD_PROFILES, false);
     g.chkCompGovernor     = mkBtn(L"", IDC_CHK_COMP_GOVERNOR,     false);
@@ -4215,7 +4404,7 @@ void CreateUI(HWND hwnd) {
     SetWindowTheme(g.editLogs, L"DarkMode_Explorer", nullptr);
     setFont(g.editLogs, g.hFontMono);
 
-    // Tab 7: RAM Analyzer & Leak Hunter + Live Graphs + Apex Toolkit (v9.3.0)
+    // Tab 7: RAM Analyzer & Leak Hunter + Live Graphs + Apex Toolkit (v9.4.0)
     g.btnLeakScan         = mkBtn(L"Scan",           IDC_BTN_LEAK_SCAN,          false);
     g.btnLeakSort         = mkBtn(L"Sort: Phys RAM", IDC_BTN_LEAK_SORT,          false);
     g.btnLeakHandles      = mkBtn(L"Inspect Hnd",    IDC_BTN_LEAK_HANDLES,       false);
@@ -4226,6 +4415,12 @@ void CreateUI(HWND hwnd) {
     g.btnLeakTrimCache    = mkBtn(L"Trim Cache",     IDC_BTN_LEAK_TRIMCACHE,     false);
     g.btnLeakReset        = mkBtn(L"Reset Base",     IDC_BTN_LEAK_RESET,         false);
     g.chkLeakWatchdog     = mkBtn(L"",               IDC_CHK_LEAK_WATCHDOG,      false);
+    g.editLeakTargetGb    = mkEdit(L"", IDC_EDIT_LEAK_TARGET_GB, ES_AUTOHSCROLL);
+    setFont(g.editLeakTargetGb, g.hFontSmall);
+    g.btnLeakPreset75     = mkBtn(L"75% Free",       IDC_BTN_LEAK_PRESET_75,     false);
+    g.btnLeakPreset80     = mkBtn(L"80% Free",       IDC_BTN_LEAK_PRESET_80,     false);
+    g.btnLeakPlan         = mkBtn(L"Plan Reclaim",   IDC_BTN_LEAK_PLAN,          false);
+    g.btnLeakExecPlan     = mkBtn(L"Execute Plan",   IDC_BTN_LEAK_EXEC_PLAN,     false);
 
     g.listLeakProcs = CreateWindowExW(0, WC_LISTVIEWW, L"",
         WS_CHILD | LVS_REPORT | LVS_SHOWSELALWAYS,
@@ -4286,7 +4481,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g.hist_gpu.push_back(0.0);
         g.hist_page.push_back(g.stats.page_pct);
 
-        // v9.3.0 FIX (#20): Offload slow GPU_PDH init (1.3-3.4s) & initial 400-process scan (0.7-3.5s)
+        // v9.4.0 FIX (#20): Offload slow GPU_PDH init (1.3-3.4s) & initial 400-process scan (0.7-3.5s)
         // to an async background thread so the GUI window appears in < 250 ms!
         HANDLE hWarm = CreateThread(nullptr, 0, [](LPVOID pHwnd) -> DWORD {
             HWND target = static_cast<HWND>(pHwnd);
@@ -4687,7 +4882,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CLEAN_COMPLETE: {
         bool waitingBg = (wParam != 0) && g.bg_drain_active;
-        // v9.3.0 FIX (#15): Keep Quick Clean / Clean Memory buttons DISABLED while BG_DRAIN is still
+        // v9.4.0 FIX (#15): Keep Quick Clean / Clean Memory buttons DISABLED while BG_DRAIN is still
         // actively draining Modified Pages / Registry / Volumes / Combine Lists — only re-enable on WM_BG_DRAIN_DONE!
         if (!waitingBg) {
             EnableWindow(g.btnQuickClean, TRUE); EnableWindow(g.btnRunClean, TRUE);
@@ -4716,7 +4911,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v9.3.0", msgB);
+                UpdateTrayIcon(L"System Memory Manager v9.4.0", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -5242,33 +5437,72 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         else if (id == IDC_CHK_AUTH_STARTUP)  toggleCfg(g.cfg.absolute_authority_on, g.chkAuthStartup);
         else if (id == IDC_CHK_SKIP_FULLSCR)  toggleCfg(g.cfg.skip_fullscreen_game, g.chkSkipFullscr);
         else if (id == IDC_CHK_GLOBAL_HOTKEY) { toggleCfg(g.cfg.global_hotkey_enabled, g.chkGlobalHotkey); SyncGlobalHotkey(hwnd); }
-        else if (id == IDC_BTN_APPLY_HOTKEY) {
-            static const uint32_t kModVals[] = { MOD_CONTROL, MOD_ALT, MOD_SHIFT, MOD_CONTROL | MOD_ALT, MOD_CONTROL | MOD_SHIFT, MOD_ALT | MOD_SHIFT, MOD_WIN | MOD_ALT };
-            int mSel = static_cast<int>(SendMessageW(g.comboHotkeyMod, CB_GETCURSEL, 0, 0));
-            int kSel = static_cast<int>(SendMessageW(g.comboHotkeyKey, CB_GETCURSEL, 0, 0));
-            uint32_t newMod = (mSel >= 0 && mSel < 7) ? kModVals[mSel] : MOD_CONTROL;
-            uint32_t newVk  = VK_F1;
-            if (kSel >= 0 && kSel < 12) newVk = static_cast<uint32_t>(VK_F1 + kSel);
-            else if (kSel >= 12 && kSel < 38) newVk = static_cast<uint32_t>('A' + (kSel - 12));
-            else if (kSel >= 38 && kSel < 48) newVk = static_cast<uint32_t>('0' + (kSel - 38));
-            uint32_t prevMod = g.cfg.global_hotkey_mods, prevVk = g.cfg.global_hotkey_vk;
-            g.cfg.global_hotkey_mods = newMod;
-            g.cfg.global_hotkey_vk   = newVk;
-            if (SyncGlobalHotkey(hwnd)) {
-                SaveAppConfig(g.cfg);
-                InvalidateRect(g.chkGlobalHotkey, nullptr, FALSE);
-                SetStatusToast(L"Global Hotkey updated to " + FormatHotkeyLabel(newMod, newVk) + L" (saved).");
+        else if (id == IDC_BTN_RECORD_HOTKEY) {
+            if (g.hotkey_recording) {
+                CancelHotkeyRecording(hwnd, true);
             } else {
-                g.cfg.global_hotkey_mods = prevMod;
-                g.cfg.global_hotkey_vk   = prevVk;
-                SyncGlobalHotkey(hwnd);
-                SetStatusToast(L"Hotkey " + FormatHotkeyLabel(newMod, newVk) + L" is already in use by another app!");
+                UnregisterHotKey(hwnd, HOTKEY_QUICK_CLEAN);
+                g.hotkey_recording = true;
+                g.hotkey_live_mods = 0;
+                SetFocus(hwnd);
+                UpdateHotkeyRecorderUI();
+                SetStatusToast(L"Recording macro hotkey... Press any key combination (Esc to cancel).");
             }
+        }
+        else if (id == IDC_BTN_RESET_HOTKEY) {
+            g.hotkey_recording = false;
+            g.hotkey_live_mods = 0;
+            g.cfg.global_hotkey_mods = MOD_CONTROL;
+            g.cfg.global_hotkey_vk   = VK_F1;
+            SyncGlobalHotkey(hwnd);
+            SaveAppConfig(g.cfg);
+            UpdateHotkeyRecorderUI();
+            SetStatusToast(L"Global Hotkey reset to default Ctrl+F1.");
         }
         else if (id == IDC_CHK_FORCE_RING0_WS)      toggleCfg(g.cfg.force_ring0_ws, g.chkForceRing0Ws);
         else if (id == IDC_CHK_WORKLOAD_PROFILES)   toggleCfg(g.cfg.workload_profiles_enabled, g.chkWorkloadProfiles);
         else if (id == IDC_CHK_COMP_GOVERNOR)       toggleCfg(g.cfg.comp_governor_enabled, g.chkCompGovernor);
         else if (id == IDC_BTN_LEAK_SCAN) { RefreshLeakHunterUI(); SetStatusToast(L"Analyzed " + std::to_wstring(g.leak_snap.top_handle_procs.size()) + L" procs & " + std::to_wstring(g.leak_snap.top_pool_tags.size()) + L" Ring-0 pool tags."); }
+        else if (id == IDC_BTN_LEAK_PRESET_75 || id == IDC_BTN_LEAK_PRESET_80) {
+            double frac = (id == IDC_BTN_LEAK_PRESET_80) ? 0.80 : 0.75;
+            uint64_t tot = g.leak_snap.phys_total_bytes > 0 ? g.leak_snap.phys_total_bytes : g.stats.phys_total;
+            double tgtGb = (static_cast<double>(tot) * frac) / (1024.0 * 1024.0 * 1024.0);
+            wchar_t gbBuf[32] = {}; swprintf(gbBuf, 31, L"%.1f", tgtGb);
+            SetWindowTextW(g.editLeakTargetGb, gbBuf);
+            ApplyLeakTargetPlan(tgtGb);
+            SetStatusToast(g.leak_plan.summary);
+        }
+        else if (id == IDC_BTN_LEAK_PLAN) {
+            wchar_t gbBuf[64] = {};
+            GetWindowTextW(g.editLeakTargetGb, gbBuf, 63);
+            double tgtGb = wcstod(gbBuf, nullptr);
+            if (tgtGb <= 0.1) {
+                uint64_t tot = g.leak_snap.phys_total_bytes > 0 ? g.leak_snap.phys_total_bytes : g.stats.phys_total;
+                tgtGb = (static_cast<double>(tot) * 0.75) / (1024.0 * 1024.0 * 1024.0);
+                swprintf(gbBuf, 63, L"%.1f", tgtGb);
+                SetWindowTextW(g.editLeakTargetGb, gbBuf);
+            }
+            ApplyLeakTargetPlan(tgtGb);
+            SetStatusToast(g.leak_plan.summary);
+        }
+        else if (id == IDC_BTN_LEAK_EXEC_PLAN) {
+            auto targets = GetLeakHunterTargetEntries();
+            if (targets.empty()) {
+                SetStatusToast(L"Click 'Plan Reclaim' (or check processes) first to select aggressors.");
+            } else {
+                uint64_t estWs = 0;
+                for (const auto& t : targets) if (!t.is_protected) estWs += (t.private_working_set > 0 ? t.private_working_set : t.working_set);
+                std::wstring msgP = L"Execute Target Free RAM Plan: Restart " + std::to_wstring(targets.size()) +
+                                    L" narrowed aggressor(s) to reclaim ~" + FormatBytes(static_cast<int64_t>(estWs)) +
+                                    L" Physical RAM?\n\nProtected OS processes are strictly excluded.";
+                if (MessageBoxW(hwnd, msgP.c_str(), L"Confirm Target Free RAM Reclaim Plan", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                    auto br = BatchRestartTargets(targets, g.cfg.restart_inherit_privs);
+                    g.leak_plan_active = false;
+                    RefreshLeakHunterUI();
+                    SetStatusToast(br.summary);
+                }
+            }
+        }
         else if (id == IDC_BTN_LEAK_SORT) {
             g.leak_sort_by_phys_ram = !g.leak_sort_by_phys_ram;
             SetWindowTextW(g.btnLeakSort, g.leak_sort_by_phys_ram ? L"Sort: Phys RAM" : L"Sort: Handles");
@@ -5514,7 +5748,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             uint32_t cd = static_cast<uint32_t>(std::max(5, _wtoi(cBuf)));
             auto selIdx = GetSelectedMonitoredIndices();
             if (selIdx.size() > 1) {
-                // v9.3.0 FIX: Bulk update Threshold & Cooldown for ALL checked/selected monitored processes!
+                // v9.4.0 FIX: Bulk update Threshold & Cooldown for ALL checked/selected monitored processes!
                 for (int idx : selIdx) {
                     if (idx >= 0 && static_cast<size_t>(idx) < g.cfg.monitored.size()) {
                         g.cfg.monitored[idx].threshold_mb = mb;
@@ -5611,7 +5845,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v9.3.0", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v9.4.0", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -5741,7 +5975,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v9.3.0 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v9.4.0 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr
@@ -5762,6 +5996,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (g.hotkey_recording &&
+            (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN ||
+             msg.message == WM_KEYUP   || msg.message == WM_SYSKEYUP)) {
+            HandleHotkeyRecordKey(hwnd, msg.message, static_cast<UINT>(msg.wParam));
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

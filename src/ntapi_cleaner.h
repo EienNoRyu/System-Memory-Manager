@@ -246,6 +246,22 @@ struct BatchActionResult {
     std::wstring summary;
 };
 
+// v9.4.0: Target Free Physical RAM Reclaim Planner (Issue #31)
+struct TargetReclaimPlan {
+    uint64_t phys_total_bytes         = 0;
+    uint64_t current_avail_bytes      = 0;
+    uint64_t target_free_bytes        = 0;
+    uint64_t deficit_bytes            = 0;
+    uint64_t planned_reclaim_bytes    = 0;
+    uint64_t max_safe_reclaim_bytes   = 0;
+    uint64_t kernel_locked_bytes      = 0;
+    double   projected_used_pct       = 0.0;
+    bool     target_already_met       = false;
+    bool     target_achievable_safely = false;
+    std::vector<HandleLeakEntry> recommended_targets;
+    std::wstring summary;
+};
+
 // Apex #1: Per-Process Handle-Type Breakdown & Safe Orphan-Handle Closer
 struct HandleTypeCount {
     std::wstring type_name;
@@ -304,6 +320,7 @@ struct CompressionStoreTelemetry {
 KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs = 60, size_t max_tags = 60, bool sort_by_phys_ram = true);
 BatchActionResult  BatchRestartTargets(const std::vector<HandleLeakEntry>& targets, bool inherit_privileges = false);
 BatchActionResult  BatchTerminateTargets(const std::vector<HandleLeakEntry>& targets);
+TargetReclaimPlan  PlanTargetFreeRamReclaim(const KernelLeakSnapshot& snap, uint64_t target_free_bytes);
 void ResetLeakHunterBaseline();
 bool TrimSystemFileCacheOnly();
 ProcessHandleBreakdown QueryProcessHandleBreakdown(DWORD pid, size_t max_closable = 64);

@@ -42,9 +42,12 @@ AppConfig LoadAppConfig() {
     c.skip_fullscreen_game     = GetPrivateProfileIntW(L"General", L"SkipFullscreen", 0, path.c_str()) != 0;
     c.global_hotkey_enabled    = GetPrivateProfileIntW(L"General", L"GlobalHotkey", 1, path.c_str()) != 0;
     c.global_hotkey_mods       = static_cast<uint32_t>(GetPrivateProfileIntW(L"General", L"GlobalHotkeyMods", MOD_CONTROL, path.c_str())) & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN);
-    if (c.global_hotkey_mods == 0) c.global_hotkey_mods = MOD_CONTROL;
     c.global_hotkey_vk         = static_cast<uint32_t>(GetPrivateProfileIntW(L"General", L"GlobalHotkeyVK", VK_F1, path.c_str()));
-    if (c.global_hotkey_vk < 0x20 || c.global_hotkey_vk > 0x87) c.global_hotkey_vk = VK_F1;
+    if (c.global_hotkey_vk < 0x08 || c.global_hotkey_vk > 0xFE) c.global_hotkey_vk = VK_F1;
+    bool bareAllowed = (c.global_hotkey_vk >= VK_F1 && c.global_hotkey_vk <= VK_F24) ||
+                       (c.global_hotkey_vk >= VK_NUMPAD0 && c.global_hotkey_vk <= VK_DIVIDE) ||
+                       c.global_hotkey_vk == VK_PAUSE || c.global_hotkey_vk == VK_SNAPSHOT || c.global_hotkey_vk == VK_INSERT;
+    if (c.global_hotkey_mods == 0 && !bareAllowed) c.global_hotkey_mods = MOD_CONTROL;
     c.absolute_authority_on    = GetPrivateProfileIntW(L"General", L"AbsoluteAuthority", 0, path.c_str()) != 0;
     c.permission_stage         = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"PermissionStage", c.absolute_authority_on ? 2 : 1, path.c_str())), 0, 2);
     c.restart_inherit_privs    = GetPrivateProfileIntW(L"General", L"RestartInheritPrivs", 0, path.c_str()) != 0;

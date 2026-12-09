@@ -212,21 +212,99 @@ def main():
         time.sleep(1.0)
         capture_hwnd(hwnd, EVID / "09_tab4_excluded.png")
 
-        # 6. Tab 5: Settings
+        # 6. Tab 5: Settings + Live Keypress/Macro Hotkey Recording (Issue #32: Ctrl+Alt+Shift+F9)
         click_client(hwnd, tab_center_x(cw, 5), 128)
         time.sleep(1.0)
         capture_hwnd(hwnd, EVID / "10_tab5_settings.png")
+        v94_frames = EVID / "_v94_frames"
+        v94_frames.mkdir(parents=True, exist_ok=True)
+        v94_idx = 0
+        def snap_v94():
+            nonlocal v94_idx
+            capture_hwnd(hwnd, v94_frames / f"v_{v94_idx:03d}.png")
+            v94_idx += 1
+
+        snap_v94()
+        # Compute exact position of btnRecordHotkey in Tab 5 (matching LayoutControls)
+        t5_margin = 14
+        t5_top = 154
+        t5_bot = ch - 28
+        t5_midX = cw // 2
+        t5_midY = t5_top + (t5_bot - t5_top) * 63 // 100
+        t5_c1x = t5_margin + 14
+        t5_c1w = t5_midX - t5_margin - 34
+        hkChkW = max(130, min(196, t5_c1w - 278))
+        hkRecW = max(160, t5_c1w - hkChkW - 72)
+        rec_cx = t5_c1x + hkChkW + 6 + hkRecW // 2
+        rec_cy = t5_midY + 104 + 12
+
+        click_client(hwnd, rec_cx, rec_cy)
+        time.sleep(0.5)
+        capture_hwnd(hwnd, EVID / "10b_tab5_hotkey_recording.png")
+        snap_v94()
+
+        # Send real hardware 3-modifier macro keypress: Ctrl + Alt + Shift + F9
+        user32.keybd_event(0x11, 0, 0, 0)  # VK_CONTROL down
+        time.sleep(0.05)
+        user32.keybd_event(0x12, 0, 0, 0)  # VK_MENU (Alt) down
+        time.sleep(0.05)
+        user32.keybd_event(0x10, 0, 0, 0)  # VK_SHIFT down
+        time.sleep(0.15)
+        snap_v94()
+        user32.keybd_event(0x78, 0, 0, 0)  # VK_F9 down
+        time.sleep(0.08)
+        user32.keybd_event(0x78, 0, 2, 0)  # VK_F9 up
+        user32.keybd_event(0x10, 0, 2, 0)  # VK_SHIFT up
+        user32.keybd_event(0x12, 0, 2, 0)  # VK_MENU up
+        user32.keybd_event(0x11, 0, 2, 0)  # VK_CONTROL up
+        time.sleep(0.6)
+        capture_hwnd(hwnd, EVID / "10c_tab5_hotkey_recorded.png")
+        snap_v94()
+
+        cfg_hk = (ROOT / "config.ini").read_text(encoding="utf-8", errors="replace")
+        hk_ok = ("GlobalHotkeyMods=7" in cfg_hk and "GlobalHotkeyVK=120" in cfg_hk)
+        log(f"[GUI-HOTKEY] Macro Recording Ctrl+Alt+Shift+F9 persistence: {'PASS' if hk_ok else 'FAIL'}")
+        if not hk_ok:
+            raise RuntimeError("Macro Hotkey Ctrl+Alt+Shift+F9 did not persist to config.ini!")
 
         # 7. Tab 6: TRACE Log Console
         click_client(hwnd, tab_center_x(cw, 6), 128)
         time.sleep(1.0)
         capture_hwnd(hwnd, EVID / "11_tab6_trace_logs.png")
 
-        # 7b. Tab 7: Kernel Pool & Handle Leak Hunter (v9.1.0)
+        # 7b. Tab 7: System-Mimicking Aggressor Swarm + Target Free Physical RAM Reclaim Planner (Issues #31 & #33)
+        swarm_procs = []
+        for mb_sz, hnd_cnt in [(700, 3000), (500, 2000), (350, 1000)]:
+            swarm_procs.append(subprocess.Popen(
+                [str(ROOT / "smm_memhog.exe"), str(mb_sz), "-", str(hnd_cnt)],
+                cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            ))
+        time.sleep(2.2)  # Allow swarm to commit 1.55 GB real RAM + 6,000 kernel handles
+
         click_client(hwnd, tab_center_x(cw, 7), 128)
-        time.sleep(1.2)
+        time.sleep(1.4)
         capture_hwnd(hwnd, EVID / "12_tab7_leak_hunter.png")
-        log("[GUI] All 12 native Windows GUI screenshots (including Tab 7 Leak Hunter) captured cleanly.")
+        snap_v94()
+
+        # Click "80% Free" preset button (x=304+34=338, y=189+12=201) to trigger Target Free RAM Planner & auto-check aggressors
+        click_client(hwnd, 338, 201)
+        time.sleep(1.0)
+        capture_hwnd(hwnd, EVID / "12b_tab7_leak_plan_selected.png")
+        for _ in range(3):
+            snap_v94()
+            time.sleep(0.25)
+
+        log_t7 = (ROOT / "system_memory_manager.log").read_text(encoding="utf-8", errors="replace") if (ROOT / "system_memory_manager.log").exists() else ""
+        plan_ok = ("[TargetPlan]" in log_t7)
+        log(f"[GUI-PLANNER] Tab 7 Target Free RAM Planner (80% Free on mimicked swarm): {'PASS' if plan_ok else 'FAIL'}")
+        if not plan_ok:
+            raise RuntimeError("Tab 7 Target Free RAM Planner did not log [TargetPlan] execution!")
+
+        # Teardown GUI swarm cleanly
+        for sp in swarm_procs:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(sp.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.4)
+        log("[GUI] All 15 native Windows GUI screenshots (including Macro Hotkey Recording & Tab 7 Target Planner) captured cleanly.")
 
         # 8. Live Heavy-Use GUI Stress Storm + Anti-Stutter UI Ping + GDI/USER/Handle Leak Check + MP4 Video
         kernel32 = ctypes.windll.kernel32
@@ -326,8 +404,14 @@ def main():
             sz_kb = out_mp4.stat().st_size // 1024 if out_mp4.exists() else 0
             ret_pct = (100.0 * ws_a / ws_b) if ws_b > 0 else 0.0
             log(f"[LIVE-RECORDER-{mode_lbl.upper()}] {ff_name} (PID {ff_proc.pid}) WS: {ws_b:.1f} MB -> {ws_a:.1f} MB (Retained={ret_pct:.1f}%) | Video={out_mp4.name} ({sz_kb} KB)")
+        subprocess.run([
+            ff, "-y", "-framerate", "2", "-i", str(v94_frames / "v_%03d.png"),
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(EVID / "v9_4_0_planner_and_hotkey.mp4")
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         import shutil
         shutil.rmtree(frames_dir, ignore_errors=True)
+        shutil.rmtree(v94_frames, ignore_errors=True)
 
         gdi_delta = gdi1 - gdi0
         usr_delta = usr1 - usr0
@@ -349,6 +433,8 @@ def main():
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["taskkill", "/F", "/T", "/IM", "SystemMemoryManager.exe"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["taskkill", "/F", "/T", "/IM", "smm_memhog.exe"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(0.5)
 
