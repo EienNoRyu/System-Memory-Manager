@@ -1910,7 +1910,7 @@ int TerminateProcessTree(DWORD root_pid) {
     return killed;
 }
 
-bool RestartProcessByPid(DWORD pid, const std::wstring& exe_path_in, const std::wstring& cmd_line_in, DWORD* new_pid_out) {
+bool RestartProcessByPid(DWORD pid, const std::wstring& exe_path_in, const std::wstring& cmd_line_in, bool inherit_privileges, DWORD* new_pid_out) {
     if (new_pid_out) *new_pid_out = 0;
     if (pid <= 4 || pid == GetCurrentProcessId()) return false;
 
@@ -1930,7 +1930,6 @@ bool RestartProcessByPid(DWORD pid, const std::wstring& exe_path_in, const std::
     size_t sl = exePath.find_last_of(L"\\/");
     if (sl != std::wstring::npos) workDir = exePath.substr(0, sl);
 
-    // Terminate cleanly and wait for exit so locks & pagefile slots are released
     HANDLE hTerm = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
     if (hTerm) {
         TerminateProcess(hTerm, 1);
@@ -1941,6 +1940,9 @@ bool RestartProcessByPid(DWORD pid, const std::wstring& exe_path_in, const std::
         Sleep(250);
     }
 
+    int activeStage = GetAuthorityStatus().permission_stage;
+    int targetStage = inherit_privileges ? activeStage : 0;
+
     std::wstring cmdMutable = cmd_line_in.empty() ? (L"\"" + exePath + L"\"") : cmd_line_in;
     std::vector<wchar_t> cmdBuf(cmdMutable.begin(), cmdMutable.end());
     cmdBuf.push_back(L'\0');
@@ -1948,22 +1950,48 @@ bool RestartProcessByPid(DWORD pid, const std::wstring& exe_path_in, const std::
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    BOOL launched = CreateProcessW(
-        exePath.c_str(),
-        cmdBuf.data(),
-        nullptr, nullptr, FALSE,
-        CREATE_DEFAULT_ERROR_MODE,
-        nullptr,
-        workDir.empty() ? nullptr : workDir.c_str(),
-        &si, &pi
-    );
+    BOOL launched = FALSE;
+
+    if ((targetStage == 0 && IsProcessElevated()) || targetStage == 2) {
+        HANDLE hPrimTok = DuplicatePrimaryTokenForStage(targetStage);
+        if (hPrimTok) {
+            std::vector<wchar_t> tokCmd(cmdMutable.begin(), cmdMutable.end());
+            tokCmd.push_back(L'\0');
+            launched = CreateProcessWithTokenW(
+                hPrimTok,
+                LOGON_WITH_PROFILE,
+                exePath.c_str(),
+                tokCmd.data(),
+                CREATE_DEFAULT_ERROR_MODE,
+                nullptr,
+                workDir.empty() ? nullptr : workDir.c_str(),
+                &si, &pi
+            );
+            CloseHandle(hPrimTok);
+        }
+    }
+
+    if (!launched) {
+        launched = CreateProcessW(
+            exePath.c_str(),
+            cmdBuf.data(),
+            nullptr, nullptr, FALSE,
+            CREATE_DEFAULT_ERROR_MODE,
+            nullptr,
+            workDir.empty() ? nullptr : workDir.c_str(),
+            &si, &pi
+        );
+    }
+
     if (launched) {
         if (new_pid_out) *new_pid_out = pi.dwProcessId;
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        const wchar_t* stName = (targetStage == 2) ? L"TI" : ((targetStage == 1) ? L"Administrator" : L"Standard User");
         LogEvent(LogLevel::INFO, L"PROC_RESTART",
                  L"Restarted " + exePath + L" (old PID=" + std::to_wstring(pid) +
-                 L" -> new PID=" + std::to_wstring(pi.dwProcessId) + L")");
+                 L" -> new PID=" + std::to_wstring(pi.dwProcessId) +
+                 L" | IP=" + (inherit_privileges ? L"ON" : L"OFF") + L" -> " + stName + L")");
         return true;
     }
     return false;

@@ -1,3 +1,8 @@
+## v8.7
+- Upgraded top-bar permission control to a 3-stage animated slider (**Standard User** -- **Administrator** -- **TI**) with distinct stage colors, custom vector icons, clickable node stops, and persisted `PermissionStage` state.
+- Added **`IP`** (Inherit Privileges) toggle box beside **Restart Process** in Tab 1: flat slate when disabled (default — safely de-elevates restarted apps to Standard User via `CreateProcessWithTokenW` using `explorer.exe`'s shell token) and luminous golden-amber glow when enabled (restarted apps inherit System Memory Manager's active permission stage).
+- Added a dark-themed floating description pop-up for the **`IP`** box that appears after hovering stationary for 1.0 second and remains visible until the mouse moves.
+
 ## v8.6
 - Fixed `Pagefile Owned` column to compute true non-resident (paged-out) private bytes (`PrivateUsage - PrivateWorkingSetSize` via `PROCESS_MEMORY_COUNTERS_EX2`) so it shows only the portion pushed out of physical RAM instead of duplicating `Private bytes`.
 - Added teal/cyan **Restart Process** button with custom GDI+ reload arrow icon beside `End Task (Del)` in Tab 1 (`Process Memory`) and in the right-click context menu.

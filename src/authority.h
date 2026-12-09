@@ -14,6 +14,7 @@ struct AuthorityStatus {
     bool  has_system_token      = false;
     bool  has_trusted_installer = false;
     bool  absolute_mode_active  = false;
+    int   permission_stage      = 0; // 0=Standard User, 1=Administrator, 2=TI
     int   privileges_enabled    = 0;
     int   privileges_total      = 19;
     DWORD trusted_installer_pid = 0;
@@ -25,6 +26,8 @@ bool IsProcessElevated();
 AuthorityStatus ActivateAbsoluteAuthority();
 AuthorityStatus DeactivateAbsoluteAuthority();
 AuthorityStatus GetAuthorityStatus();
+AuthorityStatus SetPermissionStage(int stage);
+HANDLE DuplicatePrimaryTokenForStage(int stage);
 
 class ScopedThreadAuthority {
 public:

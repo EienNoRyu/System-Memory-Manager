@@ -177,6 +177,7 @@ AuthorityStatus ActivateAbsoluteAuthority() {
     }
 
     st.absolute_mode_active = (st.has_trusted_installer || st.has_system_token || st.is_admin);
+    st.permission_stage = st.has_trusted_installer ? 2 : (st.is_admin ? 1 : 0);
     if (st.has_trusted_installer) {
         st.summary = L"TRUSTEDINSTALLER + SYSTEM + ADMIN (" + std::to_wstring(st.privileges_enabled) +
                      L"/19 Privs, TI PID " + std::to_wstring(st.trusted_installer_pid) + L")";
@@ -206,6 +207,7 @@ AuthorityStatus DeactivateAbsoluteAuthority() {
     st.privileges_enabled = EnableAllPrivileges(false);
     st.privileges_total = 19;
     st.absolute_mode_active = false;
+    st.permission_stage = st.is_admin ? 1 : 0;
     st.summary = st.is_admin
         ? (L"Kernel Mode: Administrator (" + std::to_wstring(st.privileges_enabled) + L"/19 Privs)")
         : L"Standard User";
@@ -223,10 +225,77 @@ AuthorityStatus GetAuthorityStatus() {
     ReleaseSRWLockShared(&g_auth_lock);
     if (st.summary.empty()) {
         st.is_admin = IsProcessElevated();
+        st.permission_stage = st.is_admin ? 1 : 0;
         st.privileges_enabled = EnableAllPrivileges(false);
-        st.summary = st.is_admin ? L"Kernel Mode: Administrator" : L"Standard User";
+        st.summary = st.is_admin ? L"Administrator (Ring-0)" : L"Standard User";
     }
     return st;
+}
+
+AuthorityStatus SetPermissionStage(int stage) {
+    stage = (stage < 0) ? 0 : ((stage > 2) ? 2 : stage);
+    if (stage == 2) {
+        return ActivateAbsoluteAuthority();
+    }
+    AcquireSRWLockExclusive(&g_auth_lock);
+    RevertToSelf();
+    if (g_hTrustedInstallerToken) { CloseHandle(g_hTrustedInstallerToken); g_hTrustedInstallerToken = nullptr; }
+    if (g_hSystemToken)           { CloseHandle(g_hSystemToken);           g_hSystemToken = nullptr; }
+
+    AuthorityStatus st{};
+    st.is_admin = IsProcessElevated();
+    st.privileges_total = 19;
+    st.absolute_mode_active = false;
+    if (stage == 0) {
+        st.permission_stage = 0;
+        st.privileges_enabled = 0;
+        st.summary = L"Standard User";
+    } else {
+        st.privileges_enabled = EnableAllPrivileges(false);
+        st.permission_stage = st.is_admin ? 1 : 0;
+        st.summary = st.is_admin
+            ? (L"Administrator (" + std::to_wstring(st.privileges_enabled) + L"/19 Privs)")
+            : L"Standard User";
+    }
+    g_status = st;
+    ReleaseSRWLockExclusive(&g_auth_lock);
+    AppendLog(L"[Authority] Permission Stage -> " + std::to_wstring(st.permission_stage) + L" (" + st.summary + L")");
+    return st;
+}
+
+HANDLE DuplicatePrimaryTokenForStage(int stage) {
+    if (stage == 0) {
+        DWORD expPid = 0;
+        if (HWND hShell = GetShellWindow()) GetWindowThreadProcessId(hShell, &expPid);
+        if (!expPid) expPid = FindProcessPidByName(L"explorer.exe");
+        if (!expPid) return nullptr;
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, expPid);
+        if (!hProc) hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, expPid);
+        if (!hProc) return nullptr;
+        HANDLE hTok = nullptr, hPrim = nullptr;
+        if (OpenProcessToken(hProc, TOKEN_DUPLICATE | TOKEN_QUERY, &hTok)) {
+            DuplicateTokenEx(hTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hPrim);
+            CloseHandle(hTok);
+        }
+        CloseHandle(hProc);
+        return hPrim;
+    }
+    if (stage == 2) {
+        AcquireSRWLockShared(&g_auth_lock);
+        HANDLE src = g_hTrustedInstallerToken ? g_hTrustedInstallerToken : g_hSystemToken;
+        HANDLE hPrim = nullptr;
+        if (src) {
+            DuplicateTokenEx(src, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hPrim);
+        }
+        ReleaseSRWLockShared(&g_auth_lock);
+        return hPrim;
+    }
+    HANDLE hTok = nullptr, hPrim = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &hTok)) {
+        DuplicateTokenEx(hTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hPrim);
+        CloseHandle(hTok);
+    }
+    return hPrim;
 }
 
 ScopedThreadAuthority::ScopedThreadAuthority() {

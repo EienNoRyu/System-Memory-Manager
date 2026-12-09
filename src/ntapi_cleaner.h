@@ -182,7 +182,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
 bool CleanSingleProcess(DWORD pid, int64_t* freed_out = nullptr);
 bool TerminateProcessForce(DWORD pid);
 int  TerminateProcessTree(DWORD root_pid);
-bool RestartProcessByPid(DWORD pid, const std::wstring& exe_path, const std::wstring& cmd_line, DWORD* new_pid_out = nullptr);
+bool RestartProcessByPid(DWORD pid, const std::wstring& exe_path, const std::wstring& cmd_line, bool inherit_privileges = false, DWORD* new_pid_out = nullptr);
 bool SuspendProcess(DWORD pid);
 bool ResumeProcess(DWORD pid);
 bool SetProcessPriority(DWORD pid, DWORD priority_class);

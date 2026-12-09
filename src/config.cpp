@@ -40,6 +40,8 @@ AppConfig LoadAppConfig() {
     c.skip_fullscreen_game     = GetPrivateProfileIntW(L"General", L"SkipFullscreen", 0, path.c_str()) != 0;
     c.global_hotkey_enabled    = GetPrivateProfileIntW(L"General", L"GlobalHotkey", 1, path.c_str()) != 0;
     c.absolute_authority_on    = GetPrivateProfileIntW(L"General", L"AbsoluteAuthority", 0, path.c_str()) != 0;
+    c.permission_stage         = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"PermissionStage", c.absolute_authority_on ? 2 : 1, path.c_str())), 0, 2);
+    c.restart_inherit_privs    = GetPrivateProfileIntW(L"General", L"RestartInheritPrivs", 0, path.c_str()) != 0;
     c.force_ring0_ws           = GetPrivateProfileIntW(L"General", L"ForceRing0WS_V2", 1, path.c_str()) != 0;
     c.log_level                = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"LogLevel", 0, path.c_str())), 0, 2);
     c.refresh_interval_ms      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"RefreshMs", 1000, path.c_str())), 250, 10000);
@@ -187,6 +189,8 @@ void SaveAppConfig(const AppConfig& c) {
     putB(L"General", L"SkipFullscreen", c.skip_fullscreen_game);
     putB(L"General", L"GlobalHotkey", c.global_hotkey_enabled);
     putB(L"General", L"AbsoluteAuthority", c.absolute_authority_on);
+    putI(L"General", L"PermissionStage", c.permission_stage);
+    putB(L"General", L"RestartInheritPrivs", c.restart_inherit_privs);
     putB(L"General", L"ForceRing0WS_V2", c.force_ring0_ws);
     putI(L"General", L"LogLevel", c.log_level);
     putI(L"General", L"RefreshMs", c.refresh_interval_ms);

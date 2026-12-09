@@ -34,6 +34,7 @@ constexpr UINT WM_BG_DRAIN_DONE   = WM_APP + 3;
 constexpr UINT WM_REGION_PROGRESS = WM_APP + 4;
 constexpr UINT TIMER_CLEAN_COUNTDOWN = 109;
 constexpr UINT TIMER_PERF_60FPS      = 110;
+constexpr UINT TIMER_IP_HOVER        = 111;
 
 constexpr UINT_PTR TIMER_TELEMETRY    = 1;
 constexpr UINT_PTR TIMER_ANIM         = 2;
@@ -270,6 +271,11 @@ struct AppState {
     RECT  rcAuthCard{};
     float mon_anim_pos         = 1.0f;
     RECT  rcMonSliderCard{};
+    RECT  rcIpBox{};
+    HWND  hwndIpPopup          = nullptr;
+    bool  ip_hover_tracking    = false;
+    bool  ip_popup_visible     = false;
+    POINT ip_hover_pt{};
     RECT  rcAuthPill{};
     RECT  rcPerfSidebar[6]     = {};
     std::vector<RECT> rcAdapterPills;
@@ -596,7 +602,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v8.6 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v8.7 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -634,23 +640,27 @@ void ToggleWindowShowHide(HWND hwnd) {
     }
 }
 
-void ToggleAbsoluteAuthority() {
-    if (!g.auth.absolute_mode_active) {
-        if (!IsProcessElevated()) {
-            wchar_t exePath[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-            ShellExecuteW(g.hwnd, L"runas", exePath, L"--absolute-authority", nullptr, SW_SHOWNORMAL);
-            return;
-        }
-        g.auth = ActivateAbsoluteAuthority();
-        g.cfg.absolute_authority_on = g.auth.absolute_mode_active;
-    } else {
-        g.auth = DeactivateAbsoluteAuthority();
-        g.cfg.absolute_authority_on = false;
+void SwitchPermissionStage(int stage) {
+    stage = std::clamp(stage, 0, 2);
+    if (stage >= 1 && !IsProcessElevated()) {
+        wchar_t exePath[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        const wchar_t* arg = (stage == 2) ? L"--absolute-authority" : L"--stage-admin";
+        ShellExecuteW(g.hwnd, L"runas", exePath, arg, nullptr, SW_SHOWNORMAL);
+        return;
     }
+    g.auth = SetPermissionStage(stage);
+    g.cfg.permission_stage = g.auth.permission_stage;
+    g.cfg.absolute_authority_on = (g.auth.permission_stage == 2);
     SaveAppConfig(g.cfg);
+    const wchar_t* stLbl = (g.auth.permission_stage == 2) ? L"TI (TrustedInstaller + SYSTEM)"
+                         : ((g.auth.permission_stage == 1) ? L"Administrator (Ring-0)" : L"Standard User");
+    g.status_toast = std::wstring(L"Permission Stage -> ") + stLbl;
     RECT rc{}; GetClientRect(g.hwnd, &rc);
     RECT hdr{ 0, 0, rc.right, 52 }; RECT bot{ 0, rc.bottom - 26, rc.right, rc.bottom };
     InvalidateRect(g.hwnd, &hdr, FALSE); InvalidateRect(g.hwnd, &bot, FALSE);
+}
+void ToggleAbsoluteAuthority() {
+    SwitchPermissionStage((g.auth.permission_stage == 2) ? 1 : 2);
 }
 
 void StartAsyncClean(uint32_t mask, const std::wstring& source, bool is_manual) {
@@ -1510,6 +1520,12 @@ void SwitchTab(int tab) {
     if (g.hwnd) {
         if (tab == 2) SetTimer(g.hwnd, TIMER_PERF_60FPS, 16, nullptr);
         else          KillTimer(g.hwnd, TIMER_PERF_60FPS);
+        if (tab != 1 && g.hwndIpPopup && g.ip_popup_visible) {
+            ShowWindow(g.hwndIpPopup, SW_HIDE);
+            g.ip_popup_visible = false;
+            g.ip_hover_tracking = false;
+            KillTimer(g.hwnd, TIMER_IP_HOVER);
+        }
     }
     auto sw = [](HWND h, bool show) { if (h) ShowWindow(h, show ? SW_SHOW : SW_HIDE); };
     for (int i = 0; i < NUM_TABS; ++i) InvalidateRect(g.btnTabs[i], nullptr, FALSE);
@@ -1813,39 +1829,168 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
 }
 
 void DrawAuthoritySliderCard(HDC hdc, RECT client) {
-    int panelW = 318, panelH = 38;
-    int rightEdge = client.right - 348;
-    int leftEdge  = std::max(455, rightEdge - panelW);
-    g.rcAuthCard = RECT{ leftEdge, 8, leftEdge + panelW, 8 + panelH };
+    int panelW = 364, panelH = 42;
+    int rightEdge = client.right - 344;
+    int leftEdge  = std::max(454, rightEdge - panelW);
+    g.rcAuthCard = RECT{ leftEdge, 6, leftEdge + panelW, 6 + panelH };
 
-    bool on = g.auth.absolute_mode_active;
-    DrawRoundBox(hdc, g.rcAuthCard, on ? RGB(42, 16, 22) : COL_CARD, on ? COL_RED : COL_BORDER, 8, on ? 2 : 1);
+    int stage = g.auth.permission_stage; // 0=Standard User, 1=Administrator, 2=TI
+    COLORREF cardBg = (stage == 2) ? RGB(44, 15, 22) : ((stage == 1) ? RGB(12, 38, 24) : COL_CARD);
+    COLORREF cardBr = (stage == 2) ? COL_RED         : ((stage == 1) ? COL_GREEN       : COL_BLUE);
+    COLORREF accent = (stage == 2) ? COL_RED_LT      : ((stage == 1) ? COL_GREEN_LT    : COL_BLUE_LT);
+    DrawRoundBox(hdc, g.rcAuthCard, cardBg, cardBr, 8, (stage >= 1) ? 2 : 1);
 
-    int sw = 48, sh = 22;
-    int sx = g.rcAuthCard.right - sw - 10;
-    int sy = g.rcAuthCard.top + (panelH - sh) / 2;
-    DrawRoundBox(hdc, RECT{sx, sy, sx + sw, sy + sh}, on ? COL_RED : COL_BTN_HOV, on ? COL_RED_LT : COL_MUTED, sh, 1);
+    Gdiplus::Graphics gfx(hdc);
+    gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
 
-    int knobD = sh - 6;
-    int kx = sx + 3 + static_cast<int>(std::round((sw - knobD - 6) * g.auth_anim_pos));
-    int ky = sy + 3;
-    HBRUSH hKnob = CreateSolidBrush(RGB(255, 255, 255));
-    HPEN   hKnPn = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
-    HGDIOBJ ob = SelectObject(hdc, hKnob); HGDIOBJ op = SelectObject(hdc, hKnPn);
-    Ellipse(hdc, kx, ky, kx + knobD, ky + knobD);
-    SelectObject(hdc, ob); SelectObject(hdc, op);
-    DeleteObject(hKnob); DeleteObject(hKnPn);
+    float ix = static_cast<float>(g.rcAuthCard.left + 10);
+    float iy = static_cast<float>(g.rcAuthCard.top + 11);
+    float isz = 20.0f;
+    if (stage == 0) {
+        Gdiplus::SolidBrush ub(Gdiplus::Color(255, 147, 197, 253));
+        gfx.FillEllipse(&ub, ix + 5.5f, iy + 1.5f, 9.0f, 9.0f);
+        gfx.FillPie(&ub, ix + 2.0f, iy + 11.0f, 16.0f, 12.0f, 180.0f, 180.0f);
+    } else if (stage == 1) {
+        Gdiplus::PointF shFull[6] = {
+            { ix + isz * 0.5f, iy + 1.0f }, { ix + isz - 2.0f, iy + 4.5f },
+            { ix + isz - 3.0f, iy + isz * 0.62f }, { ix + isz * 0.5f, iy + isz - 1.0f },
+            { ix + 3.0f, iy + isz * 0.62f }, { ix + 2.0f, iy + 4.5f }
+        };
+        Gdiplus::SolidBrush sb(Gdiplus::Color(235, 34, 197, 94));
+        Gdiplus::Pen sp(Gdiplus::Color(255, 134, 239, 172), 1.3f);
+        gfx.FillPolygon(&sb, shFull, 6);
+        gfx.DrawPolygon(&sp, shFull, 6);
+    } else {
+        Gdiplus::PointF shFull[6] = {
+            { ix + isz * 0.5f, iy + 1.0f }, { ix + isz - 2.0f, iy + 4.5f },
+            { ix + isz - 3.0f, iy + isz * 0.62f }, { ix + isz * 0.5f, iy + isz - 1.0f },
+            { ix + 3.0f, iy + isz * 0.62f }, { ix + 2.0f, iy + 4.5f }
+        };
+        Gdiplus::SolidBrush sb(Gdiplus::Color(240, 220, 38, 38));
+        Gdiplus::Pen sp(Gdiplus::Color(255, 252, 165, 165), 1.4f);
+        gfx.FillPolygon(&sb, shFull, 6);
+        gfx.DrawPolygon(&sp, shFull, 6);
+        Gdiplus::SolidBrush star(Gdiplus::Color(255, 254, 240, 138));
+        gfx.FillEllipse(&star, ix + 7.2f, iy + 7.2f, 5.6f, 5.6f);
+    }
+
+    float tx0 = static_cast<float>(g.rcAuthCard.left + 46);
+    float tx1 = static_cast<float>(g.rcAuthCard.right - 24);
+    float ty  = static_cast<float>(g.rcAuthCard.top + 14);
+    float tw  = std::max(120.0f, tx1 - tx0);
+    float midX = tx0 + tw * 0.5f;
+
+    Gdiplus::Pen baseTrack(Gdiplus::Color(255, 55, 65, 81), 4.0f);
+    baseTrack.SetStartCap(Gdiplus::LineCapRound); baseTrack.SetEndCap(Gdiplus::LineCapRound);
+    gfx.DrawLine(&baseTrack, tx0, ty, tx1, ty);
+
+    float thumbX = tx0 + tw * std::clamp(g.auth_anim_pos, 0.0f, 1.0f);
+    Gdiplus::Color actCol = (stage == 2) ? Gdiplus::Color(255, 239, 68, 68)
+                          : ((stage == 1) ? Gdiplus::Color(255, 34, 197, 94) : Gdiplus::Color(255, 96, 165, 250));
+    if (thumbX > tx0 + 1.0f) {
+        Gdiplus::Pen actTrack(actCol, 4.0f);
+        actTrack.SetStartCap(Gdiplus::LineCapRound); actTrack.SetEndCap(Gdiplus::LineCapRound);
+        gfx.DrawLine(&actTrack, tx0, ty, thumbX, ty);
+    }
+
+    float nodesX[3] = { tx0, midX, tx1 };
+    for (int i = 0; i < 3; ++i) {
+        bool passed = (i <= stage);
+        Gdiplus::SolidBrush nb(passed ? actCol : Gdiplus::Color(255, 75, 85, 99));
+        gfx.FillEllipse(&nb, nodesX[i] - 4.0f, ty - 4.0f, 8.0f, 8.0f);
+    }
+
+    Gdiplus::SolidBrush glowBr(Gdiplus::Color(70, actCol.GetR(), actCol.GetG(), actCol.GetB()));
+    gfx.FillEllipse(&glowBr, thumbX - 10.0f, ty - 10.0f, 20.0f, 20.0f);
+    Gdiplus::SolidBrush knobBr(Gdiplus::Color(255, 255, 255, 255));
+    Gdiplus::Pen knobPen(actCol, 2.0f);
+    gfx.FillEllipse(&knobBr, thumbX - 6.5f, ty - 6.5f, 13.0f, 13.0f);
+    gfx.DrawEllipse(&knobPen, thumbX - 6.5f, ty - 6.5f, 13.0f, 13.0f);
 
     SetBkMode(hdc, TRANSPARENT);
-    HGDIOBJ of = SelectObject(hdc, g.hFontBold); SetTextColor(hdc, on ? COL_RED_LT : COL_TEXT);
-    RECT rTop{ g.rcAuthCard.left + 10, g.rcAuthCard.top + 4, sx - 6, g.rcAuthCard.top + 20 };
-    DrawTextW(hdc, on ? L"ABSOLUTE AUTHORITY: ON" : L"ABSOLUTE AUTHORITY", -1, &rTop, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(hdc, g.hFontSmall); SetTextColor(hdc, on ? COL_ORANGE : COL_MUTED);
-    RECT rSub{ g.rcAuthCard.left + 10, g.rcAuthCard.top + 20, sx - 6, g.rcAuthCard.bottom - 2 };
-    std::wstring sub = on ? (g.auth.has_trusted_installer ? L"TrustedInstaller + SYSTEM Active" : L"NT AUTHORITY\\SYSTEM Active")
-                          : L"Slide for SYSTEM + TrustedInstaller";
-    DrawTextW(hdc, sub.c_str(), -1, &rSub, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    HGDIOBJ of = SelectObject(hdc, g.hFontSmall);
+    RECT rL0{ g.rcAuthCard.left + 32, g.rcAuthCard.top + 25, static_cast<int>(tx0 + tw * 0.30f), g.rcAuthCard.bottom - 2 };
+    RECT rL1{ static_cast<int>(midX - 54), g.rcAuthCard.top + 25, static_cast<int>(midX + 54), g.rcAuthCard.bottom - 2 };
+    RECT rL2{ static_cast<int>(tx1 - 24), g.rcAuthCard.top + 25, g.rcAuthCard.right - 4, g.rcAuthCard.bottom - 2 };
+    SetTextColor(hdc, (stage == 0) ? accent : COL_MUTED);
+    DrawTextW(hdc, L"Standard User", -1, &rL0, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    SetTextColor(hdc, (stage == 1) ? accent : COL_MUTED);
+    DrawTextW(hdc, L"Administrator", -1, &rL1, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SetTextColor(hdc, (stage == 2) ? accent : COL_MUTED);
+    DrawTextW(hdc, L"TI", -1, &rL2, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(hdc, of);
+}
+
+void DrawIpGlowBox(HDC hdc) {
+    if (g.rcIpBox.right <= g.rcIpBox.left) return;
+    bool on = g.cfg.restart_inherit_privs;
+    Gdiplus::Graphics gfx(hdc);
+    gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+
+    if (on) {
+        for (int pad = 5; pad >= 1; --pad) {
+            BYTE a = static_cast<BYTE>(22 + (5 - pad) * 18);
+            Gdiplus::Pen gp(Gdiplus::Color(a, 251, 191, 36), 2.0f);
+            Gdiplus::RectF gr(
+                static_cast<float>(g.rcIpBox.left - pad),
+                static_cast<float>(g.rcIpBox.top - pad),
+                static_cast<float>((g.rcIpBox.right - g.rcIpBox.left) + pad * 2),
+                static_cast<float>((g.rcIpBox.bottom - g.rcIpBox.top) + pad * 2)
+            );
+            gfx.DrawRectangle(&gp, gr);
+        }
+        DrawRoundBox(hdc, g.rcIpBox, RGB(78, 48, 8), RGB(251, 191, 36), 6, 2);
+    } else {
+        DrawRoundBox(hdc, g.rcIpBox, COL_CARD, COL_BORDER, 6, 1);
+    }
+
+    SetBkMode(hdc, TRANSPARENT);
+    HGDIOBJ of = SelectObject(hdc, g.hFontBold);
+    SetTextColor(hdc, on ? RGB(254, 240, 138) : COL_MUTED);
+    DrawTextW(hdc, L"IP", -1, &g.rcIpBox, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(hdc, of);
+}
+
+LRESULT CALLBACK IpPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        HDC mem = CreateCompatibleDC(hdc);
+        HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+        HGDIOBJ ob = SelectObject(mem, bmp);
+
+        bool on = g.cfg.restart_inherit_privs;
+        DrawRoundBox(mem, rc, RGB(18, 24, 34), on ? RGB(251, 191, 36) : COL_BLUE_LT, 8, 2);
+        SetBkMode(mem, TRANSPARENT);
+
+        HGDIOBJ of = SelectObject(mem, g.hFontBold);
+        SetTextColor(mem, on ? RGB(254, 240, 138) : COL_BLUE_LT);
+        RECT rTitle{ 12, 8, rc.right - 92, 26 };
+        DrawTextW(mem, L"IP - Inherit Privileges", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+
+        RECT rBadge{ rc.right - 84, 8, rc.right - 10, 26 };
+        DrawRoundBox(mem, rBadge, on ? RGB(78, 48, 8) : COL_CARD, on ? RGB(251, 191, 36) : COL_BORDER, 5, 1);
+        SelectObject(mem, g.hFontSmall);
+        SetTextColor(mem, on ? RGB(254, 240, 138) : COL_MUTED);
+        DrawTextW(mem, on ? L"ENABLED" : L"DISABLED", -1, &rBadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        SetTextColor(mem, COL_TEXT);
+        RECT rBody{ 12, 32, rc.right - 12, rc.bottom - 10 };
+        const wchar_t* desc =
+            L"Controls whether 'Restart Process' inherits System Memory Manager's active permission stage (Standard User / Administrator / TI).\n"
+            L"• OFF (Default): Safely relaunches apps as Standard User.\n"
+            L"• ON (Glowing): Relaunched apps inherit current privileges.";
+        DrawTextW(mem, desc, -1, &rBody, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(mem, of);
+
+        BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, ob); DeleteObject(bmp); DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 void DrawMonitoredSliderCard(HDC hdc, RECT rCard) {
@@ -2523,18 +2668,18 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v8.6", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v8.7", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
-    if (g.auth.absolute_mode_active && g.auth.has_trusted_installer) {
+    if (g.auth.permission_stage == 2 && g.auth.has_trusted_installer) {
         pillBg = RGB(56, 16, 24); pillBr = COL_RED; pillFg = COL_RED_LT; pillTxt = L"TrustedInstaller + SYSTEM";
-    } else if (g.auth.absolute_mode_active && g.auth.has_system_token) {
+    } else if (g.auth.permission_stage == 2 && g.auth.has_system_token) {
         pillBg = RGB(54, 34, 8); pillBr = COL_AMBER; pillFg = COL_ORANGE; pillTxt = L"NT AUTHORITY\\SYSTEM";
-    } else if (g.auth.is_admin) {
+    } else if (g.auth.permission_stage == 1 && g.auth.is_admin) {
         pillBg = RGB(12, 42, 24); pillBr = COL_GREEN; pillFg = COL_GREEN_LT; pillTxt = L"Administrator (Ring-0)";
     } else {
-        pillBg = COL_CARD; pillBr = COL_BORDER; pillFg = COL_MUTED; pillTxt = L"Standard User";
+        pillBg = COL_CARD; pillBr = COL_BLUE; pillFg = COL_BLUE_LT; pillTxt = L"Standard User";
     }
     DrawRoundBox(mem, g.rcAuthPill, pillBg, pillBr, 6, 1);
     SelectObject(mem, g.hFontSmall); SetTextColor(mem, pillFg);
@@ -2575,6 +2720,7 @@ void PaintWindow(HWND hwnd) {
         RECT rH{ 16, 158, rc.right - 310, 180 };
         DrawTextW(mem, L"Inherited Process Tree + Multi-Select (Right-Click: Suspend, Resume, Priority, Terminate Tree, Open Location)", -1, &rH, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(mem, of);
+        DrawIpGlowBox(mem);
     } else if (g.active_tab == 2) {
         DrawPerformanceTab(mem, rc);
     } else if (g.active_tab == 3) {
@@ -3110,11 +3256,12 @@ void LayoutControls(HWND hwnd) {
     place(g.btnProcClear,    320,     188, 78,  28);
     place(g.btnProcExport,   404,     188, 114, 28);
     place(g.btnProcSnapDiff, 524,     188, 96,  28);
-    place(g.btnProcClean,    w - 702, 188, 116, 28);
-    place(g.btnProcMonitor,  w - 580, 188, 176, 28);
-    place(g.btnProcExclude,  w - 398, 188, 130, 28);
-    place(g.btnProcRestart,  w - 262, 188, 132, 28);
-    place(g.btnProcKill,     w - 124, 188, 110, 28);
+    place(g.btnProcClean,    w - 742, 188, 110, 28);
+    place(g.btnProcMonitor,  w - 626, 188, 172, 28);
+    place(g.btnProcExclude,  w - 448, 188, 126, 28);
+    place(g.btnProcRestart,  w - 316, 188, 126, 28);
+    g.rcIpBox = RECT{ w - 184, 188, w - 140, 216 };
+    place(g.btnProcKill,     w - 130, 188, 116, 28);
     place(g.listProcs,       14,      224, w - 28, h - 254);
 
     // Tab 2 CPU toggles
@@ -3430,7 +3577,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE:
         g.hwnd = hwnd;
-        g.auth_anim_pos = g.auth.absolute_mode_active ? 1.0f : 0.0f;
+        g.auth_anim_pos = static_cast<float>(g.auth.permission_stage) * 0.5f;
+        g.hwndIpPopup = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            L"SMMIpPopupClass", L"", WS_POPUP,
+            0, 0, 346, 112, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr
+        );
         g.mon_anim_pos  = g.cfg.monitored_clean_enabled ? 1.0f : 0.0f;
         CreateUI(hwnd);
         LayoutControls(hwnd);
@@ -3466,7 +3618,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_LBUTTONDOWN: {
         POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-        if (PtInRect(&g.rcAuthCard, pt)) { ToggleAbsoluteAuthority(); return 0; }
+        if (PtInRect(&g.rcAuthCard, pt)) {
+            int cw = std::max(1, static_cast<int>(g.rcAuthCard.right - g.rcAuthCard.left));
+            int relX = pt.x - g.rcAuthCard.left;
+            int targetStage = (relX < cw / 3) ? 0 : ((relX < (2 * cw) / 3) ? 1 : 2);
+            SwitchPermissionStage(targetStage);
+            return 0;
+        }
+        if (g.active_tab == 1 && PtInRect(&g.rcIpBox, pt)) {
+            g.cfg.restart_inherit_privs = !g.cfg.restart_inherit_privs;
+            SaveAppConfig(g.cfg);
+            SetStatusToast(g.cfg.restart_inherit_privs
+                ? L"IP (Inherit Privileges) ENABLED - Restart Process will inherit active permissions."
+                : L"IP (Inherit Privileges) DISABLED - Restart Process will safely launch as Standard User.");
+            RECT inv{ g.rcIpBox.left - 8, g.rcIpBox.top - 8, g.rcIpBox.right + 8, g.rcIpBox.bottom + 8 };
+            InvalidateRect(hwnd, &inv, FALSE);
+            if (g.hwndIpPopup && g.ip_popup_visible) InvalidateRect(g.hwndIpPopup, nullptr, FALSE);
+            return 0;
+        }
         if (g.active_tab == 3 && PtInRect(&g.rcMonSliderCard, pt)) {
             g.cfg.monitored_clean_enabled = !g.cfg.monitored_clean_enabled;
             SaveAppConfig(g.cfg);
@@ -3519,9 +3688,46 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
     }
 
+    case WM_MOUSEMOVE: {
+        POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+        if (g.active_tab == 1 && PtInRect(&g.rcIpBox, pt)) {
+            if (g.ip_popup_visible && (pt.x != g.ip_hover_pt.x || pt.y != g.ip_hover_pt.y)) {
+                if (g.hwndIpPopup) ShowWindow(g.hwndIpPopup, SW_HIDE);
+                g.ip_popup_visible = false;
+                g.ip_hover_pt = pt;
+                SetTimer(hwnd, TIMER_IP_HOVER, 1000, nullptr);
+            } else if (!g.ip_hover_tracking) {
+                g.ip_hover_tracking = true;
+                g.ip_hover_pt = pt;
+                SetTimer(hwnd, TIMER_IP_HOVER, 1000, nullptr);
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+            }
+        } else if (g.ip_hover_tracking || g.ip_popup_visible) {
+            KillTimer(hwnd, TIMER_IP_HOVER);
+            g.ip_hover_tracking = false;
+            if (g.ip_popup_visible && g.hwndIpPopup) {
+                ShowWindow(g.hwndIpPopup, SW_HIDE);
+                g.ip_popup_visible = false;
+            }
+        }
+        break;
+    }
+
+    case WM_MOUSELEAVE: {
+        KillTimer(hwnd, TIMER_IP_HOVER);
+        g.ip_hover_tracking = false;
+        if (g.ip_popup_visible && g.hwndIpPopup) {
+            ShowWindow(g.hwndIpPopup, SW_HIDE);
+            g.ip_popup_visible = false;
+        }
+        break;
+    }
+
     case WM_SETCURSOR: {
         POINT pt{}; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
         if (PtInRect(&g.rcAuthCard, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
+        if (g.active_tab == 1 && PtInRect(&g.rcIpBox, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
         if (g.active_tab == 3 && PtInRect(&g.rcMonSliderCard, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
         if (g.active_tab == 2) {
             for (int i = 0; i < 6; ++i) if (PtInRect(&g.rcPerfSidebar[i], pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
@@ -3549,7 +3755,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_TIMER:
         if (wParam == TIMER_ANIM) {
-            float target = g.auth.absolute_mode_active ? 1.0f : 0.0f;
+            float target = static_cast<float>(g.auth.permission_stage) * 0.5f;
             if (std::fabs(g.auth_anim_pos - target) > 0.01f) {
                 g.auth_anim_pos += (target - g.auth_anim_pos) * 0.25f;
                 if (std::fabs(g.auth_anim_pos - target) <= 0.02f) g.auth_anim_pos = target;
@@ -3618,6 +3824,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (!g.clean_ui_active) {
                 KillTimer(hwnd, TIMER_CLEAN_COUNTDOWN);
             }
+        } else if (wParam == TIMER_IP_HOVER) {
+            KillTimer(hwnd, TIMER_IP_HOVER);
+            POINT cur{}; GetCursorPos(&cur);
+            POINT cli = cur; ScreenToClient(hwnd, &cli);
+            if (g.active_tab == 1 && PtInRect(&g.rcIpBox, cli) && g.hwndIpPopup) {
+                g.ip_hover_pt = cli;
+                int px = cur.x - 160;
+                int py = cur.y + 18;
+                MONITORINFO mi{ sizeof(mi) };
+                if (GetMonitorInfoW(MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST), &mi)) {
+                    if (px + 346 > mi.rcWork.right - 8) px = mi.rcWork.right - 354;
+                    if (px < mi.rcWork.left + 8) px = mi.rcWork.left + 8;
+                    if (py + 112 > mi.rcWork.bottom - 8) py = cur.y - 122;
+                }
+                SetWindowPos(g.hwndIpPopup, HWND_TOPMOST, px, py, 346, 112, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                InvalidateRect(g.hwndIpPopup, nullptr, FALSE);
+                g.ip_popup_visible = true;
+            }
         } else if (wParam == TIMER_PERF_60FPS) {
             if (g.active_tab == 2 && IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
                 RECT rc{}; GetClientRect(hwnd, &rc);
@@ -3666,7 +3890,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v8.6", msgB);
+                UpdateTrayIcon(L"System Memory Manager v8.7", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -4245,7 +4469,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (p.pid == pid) { exePath = p.exe_path; cmdLine = p.command_line; pName = p.name; break; }
                 }
                 DWORD newPid = 0;
-                if (RestartProcessByPid(pid, exePath, cmdLine, &newPid)) {
+                if (RestartProcessByPid(pid, exePath, cmdLine, g.cfg.restart_inherit_privs, &newPid)) {
                     restarted++; lastNewPid = newPid; lastName = pName;
                 } else {
                     failed++;
@@ -4342,7 +4566,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.6", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.7", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -4406,10 +4630,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     g.auto_clean_countdown = g.cfg.auto_clean_interval_sec;
 
     std::wstring cmd(lpCmdLine ? lpCmdLine : L"");
-    if (cmd.find(L"--absolute-authority") != std::wstring::npos || g.cfg.absolute_authority_on)
-        g.auth = ActivateAbsoluteAuthority();
+    if (cmd.find(L"--absolute-authority") != std::wstring::npos || g.cfg.permission_stage == 2 || g.cfg.absolute_authority_on)
+        g.auth = SetPermissionStage(2);
+    else if (cmd.find(L"--stage-admin") != std::wstring::npos || g.cfg.permission_stage == 1)
+        g.auth = SetPermissionStage(1);
     else
-        g.auth = GetAuthorityStatus();
+        g.auth = SetPermissionStage(0);
 
     if (cmd.find(L"--clean") != std::wstring::npos) {
         CleanReport rep = CleanMemory(g.cfg.mask, L"CLI Headless Clean", g.cfg.excluded, g.cfg.fast_1s_mode, g.cfg.force_ring0_ws);
@@ -4439,6 +4665,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     wc.hbrBackground = CreateSolidBrush(COL_ROOT);
     wc.lpszClassName = L"SMMNativeV66Class";
     RegisterClassExW(&wc);
+    WNDCLASSEXW wcp{};
+    wcp.cbSize        = sizeof(wcp);
+    wcp.lpfnWndProc   = IpPopupWndProc;
+    wcp.hInstance     = hInstance;
+    wcp.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+    wcp.lpszClassName = L"SMMIpPopupClass";
+    RegisterClassExW(&wcp);
 
     ULONG_PTR gdiplusToken = 0;
     Gdiplus::GdiplusStartupInput gdipIn;
@@ -4449,7 +4682,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v8.6 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v8.7 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr
