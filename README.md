@@ -1,20 +1,29 @@
-# System-Memory-Manager — Archived Older Versions (`old-versions`)
-Discrete source-code snapshots of previous versions (binaries and secrets stripped). The latest active source code lives on the default branch.
+# `System-Memory-Manager` — Archived Versions & Live Interactive Diff Index
 
-| Version Folder | Source Files |
-|---|---|
-| `v8.1/` | 16 |
-| `v8.2/` | 16 |
-| `v8.3/` | 16 |
-| `v8.4/` | 16 |
-| `v8.5/` | 16 |
-| `v8.6/` | 16 |
-| `v8.7/` | 16 |
-| `v8.8/` | 16 |
-| `v8.9/` | 16 |
-| `v8.9.0/` | 29 |
-| `v8.9.1/` | 29 |
-| `v9.0.0/` | 29 |
-| `v9.1.0/` | 29 |
-| `v9.2.0/` | 29 |
-| `v9.3.0/` | 29 |
+This orphan branch (`old-versions`) stores clean, source-only snapshots of every prior version in discrete `<version>/` folders, while [`Master`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/Master) projects **only the latest version** (`latest`).
+
+Every archived version is also anchored chronologically on [`version-timeline`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/version-timeline) via `history/<version>` tags (ending at `history/latest`), enabling **1-click native GitHub side-by-side diffs** both step-by-step and against the latest release.
+
+## Version Comparison Matrix (`16` Archived Versions -> `latest`)
+
+| Version | Browse Source | Diff vs. Previous | Diff vs. Latest | Delta vs. Latest |
+| :--- | :--- | :--- | :--- | :--- |
+| `v8.1` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v8.1) | — *(baseline)* | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.1..history/latest) | `27` files (`+6322` / `-775`) |
+| `v8.2` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v8.2) | [vs `v8.1`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.1..history/v8.2) (`7`f, `+60`/`-56`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.2..history/latest) | `27` files (`+6283` / `-740`) |
+| `v8.3` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v8.3) | [vs `v8.2`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.2..history/v8.3) (`6`f, `+105`/`-40`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.3..history/latest) | `27` files (`+6208` / `-730`) |
+| `v8.4` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v8.4) | [vs `v8.3`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.3..history/v8.4) (`4`f, `+22`/`-29`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.4..history/latest) | `27` files (`+6197` / `-712`) |
+| `v8.5` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v8.5) | [vs `v8.4`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.4..history/v8.5) (`8`f, `+140`/`-14`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.5..history/latest) | `27` files (`+6080` / `-721`) |
+| `v8.6` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v8.6) | [vs `v8.5`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.5..history/v8.6) (`6`f, `+186`/`-36`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.6..history/latest) | `27` files (`+5928` / `-719`) |
+| `v8.7` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v8.7) | [vs `v8.6`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.6..history/v8.7) (`10`f, `+424`/`-80`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.7..history/latest) | `26` files (`+5529` / `-664`) |
+| `v8.8` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v8.8) | [vs `v8.7`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.7..history/v8.8) (`11`f, `+427`/`-181`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.8..history/latest) | `24` files (`+5230` / `-611`) |
+| `v8.9` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v8.9) | [vs `v8.8`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.8..history/v8.9) (`7`f, `+297`/`-126`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.9..history/latest) | `24` files (`+4977` / `-529`) |
+| `v8.9.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v8.9.0) | [vs `v8.9`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.9..history/v8.9.0) (`15`f, `+971`/`-0`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.9.0..history/latest) | `16` files (`+4153` / `-676`) |
+| `v8.9.1` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v8.9.1) | [vs `v8.9.0`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.9.0..history/v8.9.1) (`8`f, `+327`/`-174`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.9.1..history/latest) | `14` files (`+3874` / `-550`) |
+| `v9.0.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v9.0.0) | [vs `v8.9.1`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v8.9.1..history/v9.0.0) (`12`f, `+765`/`-465`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v9.0.0..history/latest) | `13` files (`+3229` / `-205`) |
+| `v9.1.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v9.1.0) | [vs `v9.0.0`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v9.0.0..history/v9.1.0) (`9`f, `+909`/`-127`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v9.1.0..history/latest) | `12` files (`+2510` / `-268`) |
+| `v9.2.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v9.2.0) | [vs `v9.1.0`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v9.1.0..history/v9.2.0) (`10`f, `+1158`/`-80`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v9.2.0..history/latest) | `11` files (`+1408` / `-244`) |
+| `v9.3.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v9.3.0) | [vs `v9.2.0`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v9.2.0..history/v9.3.0) (`8`f, `+494`/`-81`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v9.3.0..history/latest) | `9` files (`+937` / `-186`) |
+| `v9.4.0` | [Browse](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/tree/old-versions/v9.4.0) | [vs `v9.3.0`](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v9.3.0..history/v9.4.0) (`9`f, `+636`/`-110`) | [Diff vs Latest](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/history/v9.4.0..history/latest) | `7` files (`+317` / `-92`) |
+
+---
+*Managed automatically under the Control Division Hybrid Version-Timeline Standard (`old-versions` + `version-timeline` + `history/<ver>` tags).*
