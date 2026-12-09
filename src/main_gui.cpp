@@ -976,6 +976,8 @@ void ApplyLeakTargetPlan(double targetGb) {
 // ============================================================================
 // v9.5.0: Interactive Dark-Themed 'Kernel Leak Attribution & Treatment Center'
 // ============================================================================
+void DrawRoundBox(HDC hdc, RECT rc, COLORREF fill, COLORREF border, int radius, int borderW);
+void SetStatusToast(const std::wstring& msg);
 static LRESULT CALLBACK LeakDiagWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CTLCOLOREDIT:
@@ -1102,8 +1104,8 @@ static void ShowLeakChainDiagDialog(HWND parent) {
         wc.lpfnWndProc = LeakDiagWndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hIcon = g.hIconApp;
-        wc.hIconSm = g.hIconApp;
+        wc.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
+        wc.hIconSm = wc.hIcon;
         wc.lpszClassName = L"SMMLeakDiagClass";
         RegisterClassExW(&wc);
         clsReg = true;
