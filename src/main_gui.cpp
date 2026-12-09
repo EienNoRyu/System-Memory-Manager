@@ -591,7 +591,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v8.3 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v8.4 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -2204,15 +2204,10 @@ void DrawPerformanceTab(HDC hdc, RECT client) {
         HPEN hGrid = CreatePen(PS_SOLID, 1, RGB(28, 35, 46));
         HGDIOBJ op = SelectObject(hdc, hGrid);
         for (int i = 1; i < 5; ++i) { int gy = plot.top + (plot.bottom - plot.top) * i / 5; MoveToEx(hdc, plot.left + 1, gy, nullptr); LineTo(hdc, plot.right - 1, gy); }
-        {
-            double ph = GetPerfFlowPhase();
-            int gw = plot.right - plot.left;
-            double stepG = static_cast<double>(gw) / 6.0;
-            int shiftPx = static_cast<int>(ph * (static_cast<double>(gw) / 58.0));
-            for (int i = 1; i <= 6; ++i) {
-                int gx = plot.left + static_cast<int>(stepG * i) - shiftPx;
-                if (gx > plot.left + 2 && gx < plot.right - 2) { MoveToEx(hdc, gx, plot.top + 1, nullptr); LineTo(hdc, gx, plot.bottom - 1); }
-            }
+        for (int i = 1; i < 6; ++i) {
+            int gx = plot.left + (plot.right - plot.left) * i / 6;
+            MoveToEx(hdc, gx, plot.top + 1, nullptr);
+            LineTo(hdc, gx, plot.bottom - 1);
         }
         SelectObject(hdc, op); DeleteObject(hGrid);
 
@@ -2234,15 +2229,10 @@ void DrawPerformanceTab(HDC hdc, RECT client) {
         HPEN hGrid = CreatePen(PS_SOLID, 1, RGB(28, 35, 46));
         HGDIOBJ op = SelectObject(hdc, hGrid);
         for (int i = 1; i < 5; ++i) { int gy = plot.top + (plot.bottom - plot.top) * i / 5; MoveToEx(hdc, plot.left + 1, gy, nullptr); LineTo(hdc, plot.right - 1, gy); }
-        {
-            double ph = GetPerfFlowPhase();
-            int gw = plot.right - plot.left;
-            double stepG = static_cast<double>(gw) / 6.0;
-            int shiftPx = static_cast<int>(ph * (static_cast<double>(gw) / 58.0));
-            for (int i = 1; i <= 6; ++i) {
-                int gx = plot.left + static_cast<int>(stepG * i) - shiftPx;
-                if (gx > plot.left + 2 && gx < plot.right - 2) { MoveToEx(hdc, gx, plot.top + 1, nullptr); LineTo(hdc, gx, plot.bottom - 1); }
-            }
+        for (int i = 1; i < 6; ++i) {
+            int gx = plot.left + (plot.right - plot.left) * i / 6;
+            MoveToEx(hdc, gx, plot.top + 1, nullptr);
+            LineTo(hdc, gx, plot.bottom - 1);
         }
         SelectObject(hdc, op); DeleteObject(hGrid);
 
@@ -2458,7 +2448,7 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v8.3", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v8.4", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -3578,7 +3568,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v8.3", msgB);
+                UpdateTrayIcon(L"System Memory Manager v8.4", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -4212,7 +4202,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.3", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.4", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -4319,7 +4309,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v8.3 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v8.4 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr

@@ -1,3 +1,6 @@
+## v8.4
+- Locked all Performance tab background gridlines permanently fixed (removed sub-tick horizontal grid shift so only the 60 FPS flowing spline curves glide smoothly across a stationary grid).
+
 ## v8.3 — 60 FPS GlassWire-Style Flowing Spline Performance Graphs
 - **True 60 FPS Continuous Sub-Tick Flow (`TIMER_PERF_60FPS`, 16 ms)**: Replaced tick-jumping straight polylines in Tab 2 (`Performance`) with C0-continuous sub-tick scrolling Cardinal Splines (`AddCurve`, tension `0.30`) across all views (CPU Overall, 16-Core Logical Grid, Memory, Disk R/W, Network Send/Recv, GPU 4-Engine Grid, Kernel/Pagefile, and all 6 sidebar sparklines), complete with soft neon glow strokes, vertical gradient fills, glowing live right-edge beacon dots, and scrolling gridlines (0% idle CPU when not on Tab 2).
 
