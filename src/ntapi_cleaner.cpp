@@ -1975,7 +1975,8 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                         bg_rerun.store(false);
                         if (g_cleaner_shutdown.load(std::memory_order_relaxed)) break;
                         auto tBg0 = std::chrono::steady_clock::now();
-                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                        Sleep(100);
 
                         // Anti-Thrash Cooldown Guard (#12 / #34): 30s heavy disk-flush cooldown prevents storage/filter storms under repeated cleans
                         uint64_t nowMs = GetTickCount64();
@@ -1994,7 +1995,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                             bgNotify(9, 1);
                             thComb = std::thread([&]() {
                                 try {
-                                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
                                     ScopedThreadAuthority cAuth;
                                     auto tCb0 = std::chrono::steady_clock::now();
                                     SMM_MEMORY_COMBINE_INFORMATION_EX cb{};
@@ -2011,7 +2012,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                             if (allowDiskFlush) {
                                 thMod = std::thread([&]() {
                                     try {
-                                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
                                         ScopedThreadAuthority mAuth;
                                         auto tMod0 = std::chrono::steady_clock::now();
                                         ULONG c3 = MemoryFlushModifiedList;
@@ -2033,7 +2034,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                                 bgNotify(2, 1);
                                 thReg = std::thread([&]() {
                                     try {
-                                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
                                         ScopedThreadAuthority rAuth;
                                         auto tr0 = std::chrono::steady_clock::now();
                                         NTSTATUS_T str = ntBg.NtSetSystemInformation(SystemRegistryReconciliationInformation, nullptr, 0);
@@ -2844,18 +2845,23 @@ KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs, size_t max_tags, bo
 ProcessHandleBreakdown QueryProcessHandleBreakdown(DWORD pid, size_t max_closable) {
     ProcessHandleBreakdown out{};
     out.pid = pid;
-    if (pid <= 4) return out;
+    if (pid == 0) return out;
     auto& nt = GetNtApi();
     if (!nt.NtQuerySystemInformation || !nt.NtQueryObject) return out;
 
     ScopedThreadAuthority auth;
-    HANDLE hTarget = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hTarget) hTarget = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (hTarget) {
-        wchar_t pathBuf[MAX_PATH * 2] = {};
-        DWORD sz = MAX_PATH * 2;
-        if (QueryFullProcessImageNameW(hTarget, 0, pathBuf, &sz)) {
-            out.process_name = ExtractFileNameFromPath(pathBuf);
+    HANDLE hTarget = nullptr;
+    if (pid == 4) {
+        out.process_name = L"System";
+    } else {
+        hTarget = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hTarget) hTarget = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hTarget) {
+            wchar_t pathBuf[MAX_PATH * 2] = {};
+            DWORD sz = MAX_PATH * 2;
+            if (QueryFullProcessImageNameW(hTarget, 0, pathBuf, &sz)) {
+                out.process_name = ExtractFileNameFromPath(pathBuf);
+            }
         }
     }
 
@@ -2889,6 +2895,60 @@ ProcessHandleBreakdown QueryProcessHandleBreakdown(DWORD pid, size_t max_closabl
     bool procProtected = IsProtectedSystemProcess(pid) || (pid == GetCurrentProcessId());
 
     std::unordered_map<USHORT, std::wstring> typeIdxCache;
+    // Pre-populate authoritative Kernel ObjectTypeIndex -> TypeName map via NtQueryObject(ObjectTypesInformation=3)
+    // Works for ALL processes including System (PID 4) without needing DuplicateHandle!
+    {
+        struct SMM_OBJ_TYPES_HDR { ULONG NumberOfTypes; };
+        struct SMM_OBJ_TYPE_INFO_V2 {
+            SMM_UNICODE_STRING TypeName;
+            ULONG TotalNumberOfObjects;
+            ULONG TotalNumberOfHandles;
+            ULONG TotalPagedPoolUsage;
+            ULONG TotalNonPagedPoolUsage;
+            ULONG TotalNamePoolUsage;
+            ULONG TotalHandleTableUsage;
+            ULONG HighWaterNumberOfObjects;
+            ULONG HighWaterNumberOfHandles;
+            ULONG HighWaterPagedPoolUsage;
+            ULONG HighWaterNonPagedPoolUsage;
+            ULONG HighWaterNamePoolUsage;
+            ULONG HighWaterHandleTableUsage;
+            ULONG InvalidAttributes;
+            GENERIC_MAPPING GenericMapping;
+            ULONG ValidAccessMask;
+            BOOLEAN SecurityRequired;
+            BOOLEAN MaintainHandleCount;
+            UCHAR TypeIndex;
+            CHAR ReservedByte;
+            ULONG PoolType;
+            ULONG DefaultPagedPoolCharge;
+            ULONG DefaultNonPagedPoolCharge;
+        };
+        std::vector<uint8_t> otBuf(16384);
+        ULONG otRet = 0;
+        NTSTATUS_T otSt = nt.NtQueryObject(nullptr, 3 /* ObjectTypesInformation */, otBuf.data(), static_cast<ULONG>(otBuf.size()), &otRet);
+        if (otSt == static_cast<NTSTATUS_T>(0xC0000004L) && otRet > otBuf.size() && otRet < 1024U * 1024U) {
+            otBuf.resize(otRet + 4096);
+            otSt = nt.NtQueryObject(nullptr, 3, otBuf.data(), static_cast<ULONG>(otBuf.size()), &otRet);
+        }
+        if (otSt == SMM_STATUS_SUCCESS && otRet >= sizeof(SMM_OBJ_TYPES_HDR)) {
+            const auto* hdr = reinterpret_cast<const SMM_OBJ_TYPES_HDR*>(otBuf.data());
+            uintptr_t ptr = reinterpret_cast<uintptr_t>(otBuf.data()) + ((sizeof(SMM_OBJ_TYPES_HDR) + sizeof(void*) - 1) & ~(sizeof(void*) - 1));
+            uintptr_t endPtr = reinterpret_cast<uintptr_t>(otBuf.data()) + otRet;
+            for (ULONG ti = 0; ti < hdr->NumberOfTypes && ptr + sizeof(SMM_OBJ_TYPE_INFO_V2) <= endPtr; ++ti) {
+                const auto* oti = reinterpret_cast<const SMM_OBJ_TYPE_INFO_V2*>(ptr);
+                std::wstring nm;
+                if (oti->TypeName.Buffer && oti->TypeName.Length > 0 && oti->TypeName.Length < 256) {
+                    nm.assign(oti->TypeName.Buffer, oti->TypeName.Length / sizeof(wchar_t));
+                }
+                USHORT idx = (oti->TypeIndex != 0) ? static_cast<USHORT>(oti->TypeIndex) : static_cast<USHORT>(ti + 2);
+                if (!nm.empty()) typeIdxCache[idx] = nm;
+                uintptr_t next = reinterpret_cast<uintptr_t>(oti->TypeName.Buffer) + oti->TypeName.MaximumLength;
+                if (next <= ptr + sizeof(SMM_OBJ_TYPE_INFO_V2)) next = ptr + sizeof(SMM_OBJ_TYPE_INFO_V2);
+                ptr = (next + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
+            }
+        }
+    }
     std::unordered_map<std::wstring, uint32_t> typeCounts;
     std::vector<uint8_t> objTypeBuf(1024);
 
