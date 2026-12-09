@@ -89,6 +89,7 @@ constexpr int IDC_BTN_PROC_CLEAN    = 1306;
 constexpr int IDC_BTN_PROC_MONITOR  = 1307;
 constexpr int IDC_BTN_PROC_EXCLUDE  = 1308;
 constexpr int IDC_BTN_PROC_KILL     = 1309;
+constexpr int IDC_BTN_PROC_RESTART  = 1312;
 constexpr int IDC_LIST_PROCESSES    = 1310;
 constexpr int IDC_BTN_PROC_EXPORT   = 1311;
 constexpr int IDC_BTN_PROC_SNAPDIFF = 1312;
@@ -175,6 +176,7 @@ constexpr int IDM_PROC_PRIO_IDLE    = 2018;
 constexpr int IDM_PROC_OPEN_LOC     = 2019;
 constexpr int IDM_PROC_KILL         = 2020;
 constexpr int IDM_PROC_KILL_TREE    = 2021;
+constexpr int IDM_PROC_RESTART      = 2027;
 constexpr int IDM_PROC_PRIO_RT      = 2022;
 constexpr int IDM_PROC_PRIO_ABOVE   = 2023;
 constexpr int IDM_PROC_COPY_PATH    = 2024;
@@ -323,6 +325,7 @@ struct AppState {
     HWND btnProcMonitor  = nullptr;
     HWND btnProcExclude  = nullptr;
     HWND btnProcKill     = nullptr;
+    HWND btnProcRestart  = nullptr;
     HWND listProcs       = nullptr;
     HWND btnProcExport   = nullptr;
     HWND btnProcSnapDiff = nullptr;
@@ -593,7 +596,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v8.5 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v8.6 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -757,6 +760,27 @@ void DrawMonitoredBadgeIcon(HDC hdc, int x, int y, int sz) {
     gr.DrawEllipse(&inner, fx + fs * 0.28f, fy + fs * 0.28f, fs * 0.44f, fs * 0.44f);
     Gdiplus::SolidBrush pupil(Gdiplus::Color(255, 255, 255, 255));
     gr.FillEllipse(&pupil, fx + fs * 0.41f, fy + fs * 0.41f, fs * 0.18f, fs * 0.18f);
+}
+
+void DrawRestartBadgeIcon(HDC hdc, int x, int y, int sz) {
+    Gdiplus::Graphics gfx(hdc);
+    gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    float pad = std::max(2.0f, sz * 0.16f);
+    float d   = static_cast<float>(sz) - pad * 2.0f;
+    Gdiplus::Pen arcPen(Gdiplus::Color(255, 224, 247, 255), std::max(1.8f, sz * 0.14f));
+    arcPen.SetStartCap(Gdiplus::LineCapRound);
+    arcPen.SetEndCap(Gdiplus::LineCapRound);
+    gfx.DrawArc(&arcPen, static_cast<float>(x) + pad, static_cast<float>(y) + pad, d, d, -55.0f, 285.0f);
+    float ax = static_cast<float>(x) + pad + d * 0.84f;
+    float ay = static_cast<float>(y) + pad + d * 0.18f;
+    float s  = std::max(2.8f, sz * 0.24f);
+    Gdiplus::PointF tri[3] = {
+        { ax + s * 0.45f, ay + s * 0.45f },
+        { ax - s * 0.85f, ay + s * 0.30f },
+        { ax + s * 0.30f, ay - s * 0.85f }
+    };
+    Gdiplus::SolidBrush arrBr(Gdiplus::Color(255, 224, 247, 255));
+    gfx.FillPolygon(&arrBr, tri, 3);
 }
 
 HICON CreateFunctionBadgeIcon(bool isExcluded) {
@@ -1497,7 +1521,7 @@ void SwitchTab(int tab) {
 
     sw(g.editProcSearch, tab == 1); sw(g.btnProcExpand, tab == 1); sw(g.btnProcCollapse, tab == 1);
     sw(g.btnProcSelAll, tab == 1); sw(g.btnProcClear, tab == 1); sw(g.btnProcClean, tab == 1);
-    sw(g.btnProcMonitor, tab == 1); sw(g.btnProcExclude, tab == 1); sw(g.btnProcKill, tab == 1);
+    sw(g.btnProcMonitor, tab == 1); sw(g.btnProcExclude, tab == 1); sw(g.btnProcRestart, tab == 1); sw(g.btnProcKill, tab == 1);
     sw(g.listProcs, tab == 1); sw(g.btnProcExport, tab == 1); sw(g.btnProcSnapDiff, tab == 1);
     if (tab == 1) PopulateProcessList();
 
@@ -1749,6 +1773,8 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
             fill = disabled ? COL_BTN : (pressed ? RGB(26, 107, 42) : COL_GREEN); border = disabled ? COL_BORDER : COL_GREEN_LT; fg = RGB(255,255,255);
         } else if (id == IDC_BTN_PROC_KILL || id == IDC_BTN_EX_CLEARALL) {
             fill = pressed ? RGB(165, 34, 34) : COL_RED; border = COL_RED_LT; fg = RGB(255,255,255);
+        } else if (id == IDC_BTN_PROC_RESTART) {
+            fill = pressed ? RGB(12, 74, 96) : RGB(18, 102, 130); border = COL_CYAN; fg = RGB(255,255,255);
         } else if (id == IDC_BTN_PROC_CLEAN || id == IDC_BTN_MON_ADD || id == IDC_BTN_EX_REMOVE) {
             fill = pressed ? RGB(24, 86, 185) : COL_BLUE; border = COL_BLUE_LT; fg = RGB(255,255,255);
         } else if (id == IDC_BTN_MON_REMOVE) {
@@ -1760,9 +1786,10 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
         SetBkMode(mem, TRANSPARENT);
         HGDIOBJ of = SelectObject(mem, (id == IDC_BTN_QUICK_CLEAN || id == IDC_BTN_RUN_CLEAN || (id >= IDC_TAB_BASE && id < IDC_TAB_BASE + NUM_TABS)) ? g.hFontBold : g.hFontNorm);
         SetTextColor(mem, fg);
-        bool isMonBtn  = (id == IDC_TAB_BASE + 3 || id == IDC_BTN_PROC_MONITOR || id == IDC_BTN_MON_CLEAN_NOW);
-        bool isExclBtn = (id == IDC_TAB_BASE + 4 || id == IDC_BTN_PROC_EXCLUDE);
-        if (isMonBtn || isExclBtn) {
+        bool isMonBtn     = (id == IDC_TAB_BASE + 3 || id == IDC_BTN_PROC_MONITOR || id == IDC_BTN_MON_CLEAN_NOW);
+        bool isExclBtn    = (id == IDC_TAB_BASE + 4 || id == IDC_BTN_PROC_EXCLUDE);
+        bool isRestartBtn = (id == IDC_BTN_PROC_RESTART);
+        if (isMonBtn || isExclBtn || isRestartBtn) {
             constexpr int icoSz = 14;
             constexpr int gap = 5;
             SIZE tsz{};
@@ -1770,8 +1797,9 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
             int totalW = icoSz + gap + tsz.cx;
             int startX = std::max(6, (w - totalW) / 2);
             int icoY   = (h - icoSz) / 2;
-            if (isExclBtn) DrawExcludedBadgeIcon(mem, startX, icoY, icoSz);
-            else           DrawMonitoredBadgeIcon(mem, startX, icoY, icoSz);
+            if (isExclBtn)         DrawExcludedBadgeIcon(mem, startX, icoY, icoSz);
+            else if (isRestartBtn) DrawRestartBadgeIcon(mem, startX, icoY, icoSz);
+            else                   DrawMonitoredBadgeIcon(mem, startX, icoY, icoSz);
             RECT tr{ startX + icoSz + gap, 0, w - 4, h };
             DrawTextW(mem, caption, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         } else {
@@ -2495,7 +2523,7 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v8.5", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v8.6", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -3076,16 +3104,17 @@ void LayoutControls(HWND hwnd) {
 
     // Tab 1 (Exact 1:1 Python toolbar: Expand All, Collapse All, Select All, Clear, Clean, Monitor, Exclude, End Task)
     place(g.editProcSearch,  w - 294, 154, 280, 26);
-    place(g.btnProcExpand,   14,      188, 92,  28);
-    place(g.btnProcCollapse, 112,     188, 96,  28);
-    place(g.btnProcSelAll,   214,     188, 122, 28);
-    place(g.btnProcClear,    342,     188, 86,  28);
-    place(g.btnProcExport,   434,     188, 118, 28);
-    place(g.btnProcSnapDiff, 558,     188, 122, 28);
-    place(g.btnProcClean,    w - 576, 188, 122, 28);
-    place(g.btnProcMonitor,  w - 448, 188, 178, 28);
-    place(g.btnProcExclude,  w - 264, 188, 132, 28);
-    place(g.btnProcKill,     w - 126, 188, 112, 28);
+    place(g.btnProcExpand,   14,      188, 84,  28);
+    place(g.btnProcCollapse, 104,     188, 90,  28);
+    place(g.btnProcSelAll,   200,     188, 114, 28);
+    place(g.btnProcClear,    320,     188, 78,  28);
+    place(g.btnProcExport,   404,     188, 114, 28);
+    place(g.btnProcSnapDiff, 524,     188, 96,  28);
+    place(g.btnProcClean,    w - 702, 188, 116, 28);
+    place(g.btnProcMonitor,  w - 580, 188, 176, 28);
+    place(g.btnProcExclude,  w - 398, 188, 130, 28);
+    place(g.btnProcRestart,  w - 262, 188, 132, 28);
+    place(g.btnProcKill,     w - 124, 188, 110, 28);
     place(g.listProcs,       14,      224, w - 28, h - 254);
 
     // Tab 2 CPU toggles
@@ -3242,6 +3271,7 @@ void CreateUI(HWND hwnd) {
     g.btnProcClean    = mkBtn(L"Clean Selected",          IDC_BTN_PROC_CLEAN,    false);
     g.btnProcMonitor  = mkBtn(L"Send to Monitored Clean", IDC_BTN_PROC_MONITOR,  false);
     g.btnProcExclude  = mkBtn(L"Send to Excluded",        IDC_BTN_PROC_EXCLUDE,  false);
+    g.btnProcRestart  = mkBtn(L"Restart Process",         IDC_BTN_PROC_RESTART,  false);
     g.btnProcKill     = mkBtn(L"End Task (Del)",          IDC_BTN_PROC_KILL,     false);
     g.btnProcExport   = mkBtn(L"Export CSV/JSON",         IDC_BTN_PROC_EXPORT,   false);
     g.btnProcSnapDiff = mkBtn(L"Snap / Diff",             IDC_BTN_PROC_SNAPDIFF, false);
@@ -3636,7 +3666,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v8.5", msgB);
+                UpdateTrayIcon(L"System Memory Manager v8.6", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -3955,6 +3985,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 AppendMenuW(hMenu, MF_STRING, IDM_PROC_COPY_CMD,   L"Copy Command Line");
                 AppendMenuW(hMenu, MF_STRING, IDM_PROC_PROPERTIES, L"Properties...");
                 AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(hMenu, MF_STRING, IDM_PROC_RESTART,    L"Restart Process");
                 AppendMenuW(hMenu, MF_STRING, IDM_PROC_KILL,       L"Terminate (Del)");
                 AppendMenuW(hMenu, MF_STRING, IDM_PROC_KILL_TREE,  L"Terminate Tree");
                 TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
@@ -4203,6 +4234,32 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                 }
             }
+        } else if (id == IDC_BTN_PROC_RESTART || id == IDM_PROC_RESTART) {
+            auto pids = GetSelectedPids(g.listProcs);
+            int restarted = 0, failed = 0;
+            DWORD lastNewPid = 0;
+            std::wstring lastName;
+            for (DWORD pid : pids) {
+                std::wstring exePath, cmdLine, pName;
+                for (const auto& p : g.processes) {
+                    if (p.pid == pid) { exePath = p.exe_path; cmdLine = p.command_line; pName = p.name; break; }
+                }
+                DWORD newPid = 0;
+                if (RestartProcessByPid(pid, exePath, cmdLine, &newPid)) {
+                    restarted++; lastNewPid = newPid; lastName = pName;
+                } else {
+                    failed++;
+                }
+            }
+            PopulateProcessList();
+            if (restarted == 1 && failed == 0) {
+                SetStatusToast(L"Restarted " + lastName + L" -> new PID " + std::to_wstring(lastNewPid) + L".");
+            } else if (restarted > 0) {
+                SetStatusToast(L"Restarted " + std::to_wstring(restarted) + L" process(es)" +
+                               (failed ? (L" (" + std::to_wstring(failed) + L" skipped/protected).") : L"."));
+            } else if (!pids.empty()) {
+                SetStatusToast(L"Could not restart selected process (protected system process or missing executable path).");
+            }
         } else if (id == IDC_BTN_PROC_KILL || id == IDM_PROC_KILL) {
             for (DWORD pid : GetSelectedPids(g.listProcs)) { TerminateProcessForce(pid); }
             PopulateProcessList();
@@ -4285,7 +4342,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.5", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.6", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -4392,7 +4449,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v8.5 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v8.6 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr

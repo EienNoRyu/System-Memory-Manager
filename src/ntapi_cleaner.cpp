@@ -865,15 +865,44 @@ std::vector<ProcessItem> EnumerateProcessesHierarchical() {
                 HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, item.pid);
                 if (!hProc) hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, item.pid);
                 if (hProc) {
-                    PROCESS_MEMORY_COUNTERS_EX pmc{};
-                    if (GetProcessMemoryInfo(hProc, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
-                        item.working_set      = pmc.WorkingSetSize;
-                        item.peak_working_set = pmc.PeakWorkingSetSize;
-                        item.private_bytes    = pmc.PrivateUsage;
-                        item.pagefile_owned   = pmc.PagefileUsage;
-                        item.paged_pool       = pmc.QuotaPagedPoolUsage;
-                        item.nonpaged_pool    = pmc.QuotaNonPagedPoolUsage;
-                        item.page_faults      = pmc.PageFaultCount;
+                    struct SMM_PMC_EX2 {
+                        DWORD  cb;
+                        DWORD  PageFaultCount;
+                        SIZE_T PeakWorkingSetSize;
+                        SIZE_T WorkingSetSize;
+                        SIZE_T QuotaPeakPagedPoolUsage;
+                        SIZE_T QuotaPagedPoolUsage;
+                        SIZE_T QuotaPeakNonPagedPoolUsage;
+                        SIZE_T QuotaNonPagedPoolUsage;
+                        SIZE_T PagefileUsage;
+                        SIZE_T PeakPagefileUsage;
+                        SIZE_T PrivateUsage;
+                        SIZE_T PrivateWorkingSetSize;
+                        ULONG64 SharedCommitUsage;
+                    } pmc2{};
+                    pmc2.cb = sizeof(pmc2);
+                    if (GetProcessMemoryInfo(hProc, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc2), sizeof(pmc2))) {
+                        item.working_set      = pmc2.WorkingSetSize;
+                        item.peak_working_set = pmc2.PeakWorkingSetSize;
+                        item.private_bytes    = pmc2.PrivateUsage;
+                        uint64_t residentPriv = pmc2.PrivateWorkingSetSize;
+                        item.pagefile_owned   = (pmc2.PrivateUsage > residentPriv) ? (pmc2.PrivateUsage - residentPriv) : 0;
+                        item.paged_pool       = pmc2.QuotaPagedPoolUsage;
+                        item.nonpaged_pool    = pmc2.QuotaNonPagedPoolUsage;
+                        item.page_faults      = pmc2.PageFaultCount;
+                    } else {
+                        PROCESS_MEMORY_COUNTERS_EX pmc{};
+                        pmc.cb = sizeof(pmc);
+                        if (GetProcessMemoryInfo(hProc, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+                            item.working_set      = pmc.WorkingSetSize;
+                            item.peak_working_set = pmc.PeakWorkingSetSize;
+                            item.private_bytes    = pmc.PrivateUsage;
+                            uint64_t estResident  = std::min<uint64_t>(pmc.WorkingSetSize, pmc.PrivateUsage);
+                            item.pagefile_owned   = (pmc.PrivateUsage > estResident) ? (pmc.PrivateUsage - estResident) : 0;
+                            item.paged_pool       = pmc.QuotaPagedPoolUsage;
+                            item.nonpaged_pool    = pmc.QuotaNonPagedPoolUsage;
+                            item.page_faults      = pmc.PageFaultCount;
+                        }
                     }
                     item.virtual_size = QueryProcessVirtualSizeSI(hProc);
                     DWORD hcnt = 0;
@@ -1879,6 +1908,65 @@ int TerminateProcessTree(DWORD root_pid) {
         if (TerminateProcessForce(pid)) killed++;
     }
     return killed;
+}
+
+bool RestartProcessByPid(DWORD pid, const std::wstring& exe_path_in, const std::wstring& cmd_line_in, DWORD* new_pid_out) {
+    if (new_pid_out) *new_pid_out = 0;
+    if (pid <= 4 || pid == GetCurrentProcessId()) return false;
+
+    std::wstring exePath = exe_path_in;
+    if (exePath.empty()) {
+        HANDLE hQ = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hQ) {
+            wchar_t buf[MAX_PATH * 2] = {};
+            DWORD sz = MAX_PATH * 2;
+            if (QueryFullProcessImageNameW(hQ, 0, buf, &sz)) exePath = buf;
+            CloseHandle(hQ);
+        }
+    }
+    if (exePath.empty()) return false;
+
+    std::wstring workDir;
+    size_t sl = exePath.find_last_of(L"\\/");
+    if (sl != std::wstring::npos) workDir = exePath.substr(0, sl);
+
+    // Terminate cleanly and wait for exit so locks & pagefile slots are released
+    HANDLE hTerm = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+    if (hTerm) {
+        TerminateProcess(hTerm, 1);
+        WaitForSingleObject(hTerm, 2500);
+        CloseHandle(hTerm);
+    } else {
+        TerminateProcessForce(pid);
+        Sleep(250);
+    }
+
+    std::wstring cmdMutable = cmd_line_in.empty() ? (L"\"" + exePath + L"\"") : cmd_line_in;
+    std::vector<wchar_t> cmdBuf(cmdMutable.begin(), cmdMutable.end());
+    cmdBuf.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    BOOL launched = CreateProcessW(
+        exePath.c_str(),
+        cmdBuf.data(),
+        nullptr, nullptr, FALSE,
+        CREATE_DEFAULT_ERROR_MODE,
+        nullptr,
+        workDir.empty() ? nullptr : workDir.c_str(),
+        &si, &pi
+    );
+    if (launched) {
+        if (new_pid_out) *new_pid_out = pi.dwProcessId;
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        LogEvent(LogLevel::INFO, L"PROC_RESTART",
+                 L"Restarted " + exePath + L" (old PID=" + std::to_wstring(pid) +
+                 L" -> new PID=" + std::to_wstring(pi.dwProcessId) + L")");
+        return true;
+    }
+    return false;
 }
 
 bool IsFullscreenAppActive() {
