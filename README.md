@@ -27,3 +27,4 @@ Every archived version is also anchored chronologically on [`version-timeline`](
 
 ---
 *Managed automatically under the Control Division Hybrid Version-Timeline Standard (`old-versions` + `version-timeline` + `history/<ver>` tags).*
+| `v9.4.1` → `v9.5.0` | `2026-12-09` | 15 files (`+1115` / `-384`) | Strict Zero-Trim Exclusion Shield (`#37`), Sub-1s Full-Depth Parallel Clean (`#38`), `ConT` Pool Tag Fix (`#39`), Native Kernel Leak Attribution & Treatment Center (`#40`) | [Compare](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/compare/v9.4.1...v9.5.0) |
