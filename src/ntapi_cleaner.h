@@ -175,10 +175,12 @@ MemoryStats QueryMemoryStats();
 CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                         const std::vector<ExcludedEntry>& excluded = {},
                         bool fast_1s_mode = true,
-                        bool force_ring0_ws = true,
+                        bool force_ring0_ws = false,
                         HWND bg_notify_hwnd = nullptr,
                         UINT bg_notify_msg = 0,
                         UINT reg_progress_msg = 0);
+void RequestCleanerShutdown();
+bool IsProtectedSystemProcess(DWORD pid);
 bool CleanSingleProcess(DWORD pid, int64_t* freed_out = nullptr);
 bool TerminateProcessForce(DWORD pid);
 int  TerminateProcessTree(DWORD root_pid);

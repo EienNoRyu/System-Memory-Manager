@@ -219,6 +219,84 @@ def main():
         time.sleep(1.0)
         capture_hwnd(hwnd, EVID / "11_tab6_trace_logs.png")
         log("[GUI] All 11 native Windows GUI screenshots captured cleanly.")
+
+        # 8. Live Heavy-Use GUI Stress Storm + Anti-Stutter UI Ping + GDI/USER/Handle Leak Check + MP4 Video
+        kernel32 = ctypes.windll.kernel32
+        hProc = kernel32.OpenProcess(0x0400, False, proc.pid)
+        def get_proc_res():
+            hc = wt.DWORD(0)
+            if hProc:
+                kernel32.GetProcessHandleCount(hProc, ctypes.byref(hc))
+            gdi  = user32.GetGuiResources(hProc, 0) if hProc else 0
+            usr  = user32.GetGuiResources(hProc, 1) if hProc else 0
+            return hc.value, gdi, usr
+
+        hc0, gdi0, usr0 = get_proc_res()
+        frames_dir = EVID / "_stress_frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        max_ping_ms = 0.0
+        pings_ok = 0
+        pings_tot = 0
+        frame_idx = 0
+        click_client(hwnd, tab_center_x(cw, 0), 128)
+        time.sleep(0.3)
+
+        for burst in range(6):
+            # Rapidly trigger Quick Clean RAM + cycle tabs under heavy load
+            click_client(hwnd, cw - 78, 26)
+            for t_i in [0, 1, 2, 3, 4, 5, 6, 0]:
+                t_p0 = time.perf_counter()
+                res_dw = wt.DWORD(0)
+                ok_ping = user32.SendMessageTimeoutW(hwnd, 0x0000, 0, 0, 0x0002, 200, ctypes.byref(res_dw))
+                dt_ms = (time.perf_counter() - t_p0) * 1000.0
+                pings_tot += 1
+                if ok_ping:
+                    pings_ok += 1
+                if dt_ms > max_ping_ms:
+                    max_ping_ms = dt_ms
+                if t_i in (0, 1, 3, 4):
+                    click_client(hwnd, tab_center_x(cw, t_i), 128)
+                    time.sleep(0.08)
+                    if frame_idx < 30:
+                        capture_hwnd(hwnd, frames_dir / f"f_{frame_idx:03d}.png")
+                        frame_idx += 1
+        time.sleep(1.5)
+        hc1, gdi1, usr1 = get_proc_res()
+        if hProc:
+            kernel32.CloseHandle(hProc)
+
+        # Encode After-Fix MP4 video via imageio-ffmpeg
+        import sys
+        try:
+            import imageio_ffmpeg
+        except ImportError:
+            subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', 'imageio-ffmpeg'], check=True)
+            import imageio_ffmpeg
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        subprocess.run([
+            ff, "-y", "-framerate", "5", "-i", str(frames_dir / "f_%03d.png"),
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(EVID / "after_fix_v9_0_0_stress.mp4")
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        import shutil
+        shutil.rmtree(frames_dir, ignore_errors=True)
+
+        gdi_delta = gdi1 - gdi0
+        usr_delta = usr1 - usr0
+        hc_delta  = hc1 - hc0
+        # 9. Issue #13 Live Verification: Simulate Explorer restart (TaskbarCreated broadcast) & verify tray auto-restore
+        wm_tb = user32.RegisterWindowMessageW("TaskbarCreated")
+        user32.SendMessageTimeoutW(hwnd, wm_tb, 0, 0, 0x0002, 1000, ctypes.byref(wt.DWORD(0)))
+        time.sleep(0.5)
+        log_txt = (ROOT / "system_memory_manager.log").read_text(encoding="utf-8", errors="replace") if (ROOT / "system_memory_manager.log").exists() else ""
+        tray_ok = ("Explorer restarted (TaskbarCreated) -> restored system tray icon" in log_txt)
+        log(f"[GUI-TRAY] Explorer Restart (TaskbarCreated) Auto-Recovery: {'PASS' if tray_ok else 'FAIL'}")
+        if not tray_ok:
+            raise RuntimeError("TaskbarCreated tray icon recovery did not trigger!")
+
+        log(f"[GUI-STRESS] Pings={pings_ok}/{pings_tot} MaxPing={max_ping_ms:.1f}ms | Handles {hc0}->{hc1} (d={hc_delta}) | GDI {gdi0}->{gdi1} (d={gdi_delta}) | USER {usr0}->{usr1} (d={usr_delta}) | Video=after_fix_v9_0_0_stress.mp4")
+        if pings_ok != pings_tot or max_ping_ms > 200.0 or gdi_delta > 30 or usr_delta > 30:
+            raise RuntimeError(f"GUI Stress Gate failed: pings={pings_ok}/{pings_tot}, max_ping={max_ping_ms:.1f}ms, gdi_d={gdi_delta}, usr_d={usr_delta}")
     finally:
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

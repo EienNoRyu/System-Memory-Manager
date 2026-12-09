@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
         if (f) { std::fprintf(f, "%lu\n", static_cast<unsigned long>(GetCurrentProcessId())); std::fclose(f); }
     }
     // Stay resident until terminated by the LBBDSA harness
-    Sleep(180000);
+    Sleep(45000);
     VirtualFree(buf, 0, MEM_RELEASE);
     return 0;
 }
