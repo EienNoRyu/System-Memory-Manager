@@ -65,7 +65,7 @@ def cmd_pull_release(cfg, dest: pathlib.Path):
 def cmd_publish(cfg, tag: str, message: str):
     repo = cfg["repo"]
     tok  = cfg["token"]
-    branch = cfg.get("branch", "Master")
+    branch = "Master" if cfg.get("branch", "Master").lower() == "master" else cfg.get("branch", "Master")
     subprocess.run(["git", "add", "-A"], check=True)
     subprocess.run(["git", "commit", "-m", message], check=False)
     remote = f"https://x-access-token:{tok}@github.com/{repo}.git"
@@ -77,7 +77,7 @@ def cmd_publish(cfg, tag: str, message: str):
 
 def main():
     ap = argparse.ArgumentParser(description="System Memory Manager GitHub CI/CD Controller")
-    ap.add_argument("--config", default="/working_dir/.shared_github_vault/github_token_smm.json")
+    ap.add_argument("--config", default="/working_dir/.shared_gdrive_vault/github_token - System-Memory-Manager.json")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     p_pub = sub.add_parser("publish")
