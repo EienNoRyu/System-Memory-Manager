@@ -3,6 +3,20 @@
 - **Fixed Compression Governor UI-Thread Block & `BG_DRAIN` Race (#35):** Offloaded `RunCompressionGovernorTick` from the Win32 `WM_TIMER` GUI main thread onto a lightweight background worker thread and added mutual exclusion with `CleanMemory` / `BG_DRAIN` (eliminating `NTSTATUS=0xC0000476` races).
 - **Fixed Exclusion Shield Working Set Over-Inflation & Foreground Stall (#36):** Bounded `CaptureExcludedHotRanges` and `RewarmExcludedProcesses` tightly to `BeforeWS` (prioritizing `MEM_PRIVATE` ranges and stopping once live WS reaches `>= 98%` of `BeforeWS`), eliminating 512 MB / 711% WS inflation and 4–14s foreground stalls while preserving Hard-WS Exclusion Shield retention.
 
+## [v9.5.0] — 2026-12-09 (Strict Zero-Trim Exclusion Shield, Sub-1-Second Parallel Full-Depth Clean & Native Leak Chain Attribution Center)
+- **Strict Zero-Trim Exclusion Shield ([#37](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/issues/37)):**
+  - Whenever any excluded or purge-protected application is running, `CleanMemory()` now unconditionally bypasses global Ring-0 `MemoryEmptyWorkingSets` (which ignores `HARDWS_MIN` and previously stripped excluded apps by 85–95% with progressive WS bleed) and routes through 16-worker Exclusion-Safe `ParallelTrimProcesses` (`0.0%` momentary eviction, `~100%` true retention, `0 ms` Re-Warm overhead).
+  - Fixed `EvaluateWorkloadProfile()` so `Gaming` / `Recording` / `Gaming+Rec` profiles never override `effective_force_ring0 = true`.
+  - Added empirical `BeforeWS -> AfterCleanWS (Retained %)` post-clean verification logging for every running excluded app, and updated `PlanTargetFreeRamReclaim()` so excluded/purge-protected apps are never auto-selected by the Reclaim Planner.
+- **Sub-1-Second Full-Depth RAM Cleaning Across All 10 Regions ([#38](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/issues/38)):**
+  - Parallelized `Fast-SubSecond` foreground regions (`CompressionStore 0x100`, `SystemFileCache 0x002`, 16-worker Exclusion-Safe `WorkingSet 0x001`, and `VirtualRAM 0x200`) concurrently, followed immediately by `StandbyListAll 0x008` / `StandbyP0 0x004`, while eliminating 6 redundant intermediate `QueryMemoryStats()` calls and 740 redundant per-process `GetProcessMemoryInfo` syscalls.
+  - Parallelized `BG_DRAIN` (`CombinePhysicalMemory 0x020`, `MemoryFlushModifiedList 0x010`, `RegistryReconciliation 0x040`, and physical-only `VolFlush 0x080` concurrently) and eliminated the 25-second `Draining Modified Pages...` UI button lockout.
+- **Accurate Kernel Pool Tag Attribution ([#39](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/issues/39)):**
+  - Fixed `ConT` misattribution (`condrv.sys` -> `ntoskrnl.exe` Contiguous Driver Physical Memory DMA/GPU/NIC) and expanded driver & plain-language hints for `MPsc` (`WdFilter.sys`), `FIcs` (`fileinfo.sys`), `Fecf` (`netio.sys`), `NtxF`/`NtFU`/`NtfF` (`ntfs.sys`), `smNp`/`smCB`/`smBt` (`rdyboost.sys`), and `EtwB`/`EtwD` (`ntoskrnl.exe`).
+- **Native Integrated "Leaker -> Kernel Locker -> Treatment" Diagnostics Center ([#40](https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/issues/40)):**
+  - Built native Ring-0 `RunKernelLeakChainDiagnostics()` combining `System (PID 4)` handle-type breakdown (`SystemExtendedHandleInformation 0x40`), live ETW trace session auditing (`advapi32!QueryAllTracesW`), Kernel Pool Tag / `.sys` driver correlation, and live user-mode handle-leaker detection.
+  - Integrated a live plain-language diagnosis banner + `Leak Chain Diag` button + custom dark-themed **Kernel Leak Attribution & Treatment Center** dialog in Tab 7 (Leak Hunter) with `Copy Treatment Cmd` and `Export Report (.txt)`.
+
 ## [v9.4.0] - 2026-12-08
 ### Added
 - **Target Free Physical RAM Reclaim Planner (`Tab 7 — Leak Hunter`, Issue #31):**

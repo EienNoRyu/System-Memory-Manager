@@ -320,7 +320,39 @@ struct CompressionStoreTelemetry {
 KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs = 60, size_t max_tags = 60, bool sort_by_phys_ram = true);
 BatchActionResult  BatchRestartTargets(const std::vector<HandleLeakEntry>& targets, bool inherit_privileges = false);
 BatchActionResult  BatchTerminateTargets(const std::vector<HandleLeakEntry>& targets);
-TargetReclaimPlan  PlanTargetFreeRamReclaim(const KernelLeakSnapshot& snap, uint64_t target_free_bytes);
+// v9.5.0: Native Integrated 'Leaker -> Kernel Locker (Until Reboot) -> Treatment' Diagnostics (Issue #40)
+struct LeakChainFinding {
+    std::wstring severity;          // L"CRITICAL", L"WARNING", L"INFO", L"HEALTHY"
+    std::wstring title;             // Concise plain-language headline
+    std::wstring leaker;            // Who is leaking handles/objects/I-O
+    std::wstring kernel_locker;     // Who is taking & locking it in kernel until reboot (or user-mode only)
+    uint64_t     locked_bytes  = 0; // Estimated kernel pool bytes pinned
+    bool         reboot_needed = false;
+    std::wstring treatment;         // Plain-language recommended fix
+    std::wstring action_cmd;        // Optional copyable PowerShell / sc command
+    DWORD        target_pid    = 0; // Optional user-mode PID that can be restarted immediately
+    std::wstring target_service;    // Optional Windows service name
+};
+
+struct LeakChainDiagnosticsReport {
+    uint64_t total_handles            = 0;
+    uint32_t system_pid4_handles      = 0;
+    uint32_t system_pid4_file_handles = 0;
+    uint64_t kernel_nonpaged_bytes    = 0;
+    uint64_t kernel_paged_bytes       = 0;
+    uint64_t etw_pool_bytes           = 0;
+    uint32_t etw_active_sessions      = 0;
+    uint64_t file_filter_chain_bytes  = 0;
+    uint64_t wfp_net_chain_bytes      = 0;
+    std::vector<HandleTypeCount>   system_pid4_top_types;
+    std::vector<std::wstring>      etw_session_names;
+    std::vector<LeakChainFinding>  findings;
+    std::wstring                   headline_summary;
+    std::wstring                   full_plain_report;
+};
+
+TargetReclaimPlan          PlanTargetFreeRamReclaim(const KernelLeakSnapshot& snap, uint64_t target_free_bytes, const std::vector<ExcludedEntry>& excluded = {});
+LeakChainDiagnosticsReport RunKernelLeakChainDiagnostics(const KernelLeakSnapshot& snap);
 bool               IsBgDrainActive();
 bool               IsSafeVolumeForKernelFlush(const std::wstring& fs_name, const std::wstring& dos_device_target, bool has_physical_disk_number);
 void ResetLeakHunterBaseline();

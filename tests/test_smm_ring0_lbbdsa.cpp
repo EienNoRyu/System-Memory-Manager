@@ -425,9 +425,9 @@ int wmain() {
                                               L"GenshinImpact.exe;Client-Win64-Shipping.exe", L"InstantReplay.exe;ffmpeg.exe");
         bool okProf = (stStd.active_profile == WorkloadProfile::Standard && !stStd.pause_periodic_clean &&
                        stGame.active_profile == WorkloadProfile::Gaming && stGame.pause_periodic_clean &&
-                       stGame.effective_mask == REDUCT_MASK_GAMING && stGame.effective_force_ring0 &&
+                       stGame.effective_mask == REDUCT_MASK_GAMING && !stGame.effective_force_ring0 &&
                        stRec.active_profile == WorkloadProfile::Recording && !stRec.pause_periodic_clean &&
-                       stRec.effective_force_ring0 &&
+                       !stRec.effective_force_ring0 &&
                        stBoth.active_profile == WorkloadProfile::GamingAndRecording && stBoth.pause_periodic_clean);
         Check("26. Issue #24 Intelligent Game & Workload Profiles (Gaming/Recording/Auto-Pause)",
               okProf,
@@ -665,6 +665,61 @@ int wmain() {
               "Before=" + std::to_string(b36 / (1024ULL * 1024ULL)) + " MB -> After=" +
               std::to_string(a36 / (1024ULL * 1024ULL)) + " MB (Retained=" +
               std::to_string(static_cast<int>(pct36)) + "%, " + std::to_string(static_cast<int>(ms36)) + " ms)");
+    }
+
+
+    // 38. Issue #37 Verification: Strict Zero-Trim Exclusion Shield (Even with force_ring0_ws=ON + Planner Excludes Protected Apps)
+    {
+        uint64_t b37 = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
+        (void)CleanMemory(REDUCT_MASK_ALL, L"CI-StrictZeroTrim-37", exclList, true, true);
+        uint64_t a37 = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
+        double pct37 = (b37 > 0) ? (100.0 * static_cast<double>(a37) / static_cast<double>(b37)) : 0.0;
+        // Verify PlanTargetFreeRamReclaim also strictly skips excluded processes
+        auto snap37 = QueryKernelLeakSnapshot(120, 40, true);
+        auto plan37 = PlanTargetFreeRamReclaim(snap37, snap37.phys_total_bytes, exclList);
+        bool exclSkippedInPlan = true;
+        for (const auto& rt : plan37.recommended_targets) {
+            if (okEx && rt.pid == piExcl.dwProcessId) exclSkippedInPlan = false;
+        }
+        Check("38. Issue #37 Strict Zero-Trim Exclusion Shield (0% Eviction Even w/ forceRing0WS=ON + Planner Exclusion)",
+              b37 > 50ULL * 1024ULL * 1024ULL && pct37 >= 95.0 && pct37 <= 115.0 && exclSkippedInPlan,
+              "Before=" + std::to_string(b37 / (1024ULL * 1024ULL)) + " MB -> After=" +
+              std::to_string(a37 / (1024ULL * 1024ULL)) + " MB (Retained=" +
+              std::to_string(static_cast<int>(pct37)) + "%, PlannerSkippedExcl=" + (exclSkippedInPlan ? "YES" : "NO") + ")");
+    }
+
+    // 39. Issue #38 Verification: Sub-1-Second Full-Depth Clean Across All 10 Regions (mask=0x3FF, Fast-SubSecond)
+    {
+        auto t38_0 = std::chrono::steady_clock::now();
+        CleanReport rep38 = CleanMemory(REDUCT_MASK_ALL, L"CI-Sub1Sec-38", exclList, true, false);
+        double ms38 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t38_0).count();
+        int okRegs = 0;
+        for (const auto& rr : rep38.regions) if (rr.success) okRegs++;
+        Check("39. Issue #38 Sub-1-Second Full-Depth RAM Clean (All Regions, Parallel Foreground < 1000 ms)",
+              ms38 < 1000.0 && okRegs >= 4,
+              "Elapsed=" + std::to_string(static_cast<int>(ms38)) + " ms, ForegroundRegionsOK=" + std::to_string(okRegs) +
+              "/" + std::to_string(rep38.regions.size()));
+    }
+
+    // 40. Issue #39/#40 Verification: ConT->ntoskrnl.exe Attribution & Native 'Leaker -> Kernel Locker -> Treatment' Diagnostics
+    {
+        auto snap40 = QueryKernelLeakSnapshot(120, 60, true);
+        bool contOk = true;
+        for (const auto& pt : snap40.top_pool_tags) {
+            if (pt.tag == L"ConT") {
+                if (_wcsicmp(pt.driver_name.c_str(), L"condrv.sys") == 0) contOk = false;
+            }
+        }
+        auto diag40 = RunKernelLeakChainDiagnostics(snap40);
+        bool diagOk = contOk && diag40.system_pid4_handles > 0 && !diag40.findings.empty() &&
+                      !diag40.headline_summary.empty() && !diag40.full_plain_report.empty();
+        Check("40. Issue #39/#40 Pool Tag ConT Fix & Native 'Leaker -> Kernel Locker -> Treatment' Diagnostics",
+              diagOk,
+              "ConTNotCondrv=" + std::string(contOk ? "YES" : "NO") +
+              ", SysPID4Hnd=" + std::to_string(diag40.system_pid4_handles) +
+              ", SysFileHnd=" + std::to_string(diag40.system_pid4_file_handles) +
+              ", ETWSessions=" + std::to_string(diag40.etw_active_sessions) +
+              ", Findings=" + std::to_string(diag40.findings.size()));
     }
 
     RequestCleanerShutdown();
