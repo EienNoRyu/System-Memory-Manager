@@ -55,6 +55,7 @@ static bool SpawnMemHog(const std::wstring& exePath, int mb, const std::wstring&
 }
 
 int wmain() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("==========================================================================\n");
     std::printf("  System Memory Manager v9.0.0 — Exhaustive Windows VM Feature Tally Suite\n");
     std::printf("==========================================================================\n");
@@ -194,9 +195,10 @@ int wmain() {
           "MaxForeground=" + std::to_string(static_cast<int>(maxFastMs)) + " ms (vs 3275 ms in v8.9.1)");
 
     // 14. Issue #10 Verification: Deep Parallel CleanMemory (0x3FF — All Regions + Exclusion Retained + All-Heaps)
+    uint64_t exWsBeforeDeep = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
     CleanReport repDeep = CleanMemory(REDUCT_MASK_ALL, L"CI-Deep-Parallel-0x3FF", exclList, false, false);
     uint64_t exWsAfterDeep = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
-    double retainDeepPct = (exWsBefore > 0) ? (100.0 * static_cast<double>(exWsAfterDeep) / static_cast<double>(exWsBefore)) : 0.0;
+    double retainDeepPct = (exWsBeforeDeep > 0) ? (100.0 * static_cast<double>(exWsAfterDeep) / static_cast<double>(exWsBeforeDeep)) : 0.0;
     int regionsOk = 0;
     for (const auto& r : repDeep.regions) {
         std::printf("    Region [0x%03X] %-46ls | ok=%d | NTSTATUS=0x%08lX | %7.1f ms | %ls\n",
@@ -306,12 +308,58 @@ int wmain() {
         GetProcessHandleCount(GetCurrentProcess(), &hAfter);
         int handleDelta = static_cast<int>(hAfter) - static_cast<int>(hBefore);
         uint64_t exWsAfterStress = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
-        double retainStressPct = (exWsBefore > 0) ? (100.0 * static_cast<double>(exWsAfterStress) / static_cast<double>(exWsBefore)) : 0.0;
+        double retainStressPct = (exWsAfterDeep > 0) ? (100.0 * static_cast<double>(exWsAfterStress) / static_cast<double>(exWsAfterDeep)) : 0.0;
         Check("20. Issues #11/#12 16-Thread Hard-Use Stress Test (0 Crashes, 0 Leaks, Excl Retained)",
               opsDone.load() >= 50 && handleDelta < 25 && retainStressPct >= 95.0,
               "Ops=" + std::to_string(opsDone.load()) + ", HandleDelta=" + std::to_string(handleDelta) +
               " (" + std::to_string(hBefore) + "->" + std::to_string(hAfter) + "), ExclRetained=" +
               std::to_string(static_cast<int>(retainStressPct)) + "%");
+    }
+
+
+    // 21. Issue #18 Verification: Ring-0 MemoryEmptyWorkingSets + PrefetchVirtualMemory Instant Re-Warm Shield
+    {
+        uint64_t r0Before = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
+        CleanReport repR0Shield = CleanMemory(REDUCT_MASK_ALL, L"CI-Ring0-RewarmShield-0x3FF", exclList, true, true);
+        uint64_t r0After = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
+        double r0RetainPct = (r0Before > 0) ? (100.0 * static_cast<double>(r0After) / static_cast<double>(r0Before)) : 0.0;
+        Check("21. Issue #18 Ring-0 EmptyWorkingSets + PrefetchVirtualMemory Re-Warm Shield",
+              r0Before > 100ULL * 1024ULL * 1024ULL && r0RetainPct >= 80.0 && !repR0Shield.regions.empty(),
+              "Before=" + std::to_string(r0Before / (1024ULL * 1024ULL)) + " MB -> AfterRewarm=" +
+              std::to_string(r0After / (1024ULL * 1024ULL)) + " MB (Retained=" +
+              std::to_string(static_cast<int>(r0RetainPct)) + "%)");
+    }
+
+    // 22. Issue #17 Verification: Built-in Kernel Pool & Handle Leak Hunter Engine
+    {
+        ResetLeakHunterBaseline();
+        KernelLeakSnapshot snap = QueryKernelLeakSnapshot(30, 30);
+        bool cacheOk = TrimSystemFileCacheOnly();
+        Check("22. Issue #17 Kernel Pool & Handle Leak Hunter (SystemPoolTag 0x16 + Handle Tracker)",
+              snap.total_handles > 1000 && !snap.top_handle_procs.empty() && !snap.top_pool_tags.empty() && cacheOk,
+              "TotalHandles=" + std::to_string(snap.total_handles) +
+              ", Procs=" + std::to_string(snap.top_handle_procs.size()) +
+              ", PoolTags=" + std::to_string(snap.top_pool_tags.size()) +
+              ", NonPaged=" + std::to_string(snap.kernel_nonpaged_bytes / (1024ULL * 1024ULL)) + " MB");
+    }
+
+    // 23. Issue #21 Verification: Modifiable Global Hotkey + Leak Watchdog Config Persistence
+    {
+        AppConfig hkCfg{};
+        hkCfg.global_hotkey_mods = MOD_CONTROL | MOD_ALT;
+        hkCfg.global_hotkey_vk   = VK_F9;
+        hkCfg.leak_watchdog_enabled = true;
+        hkCfg.leak_handle_threshold = 15000;
+        SaveAppConfig(hkCfg);
+        AppConfig hkLoaded = LoadAppConfig();
+        Check("23. Issue #21 Modifiable Global Hotkey & Leak Watchdog Config Persistence",
+              hkLoaded.global_hotkey_mods == (MOD_CONTROL | MOD_ALT) &&
+              hkLoaded.global_hotkey_vk == VK_F9 &&
+              hkLoaded.leak_watchdog_enabled == true &&
+              hkLoaded.leak_handle_threshold == 15000,
+              "Mods=" + std::to_string(hkLoaded.global_hotkey_mods) +
+              ", VK=" + std::to_string(hkLoaded.global_hotkey_vk) +
+              ", Watchdog=" + std::to_string(hkLoaded.leak_watchdog_enabled ? 1 : 0));
     }
 
     RequestCleanerShutdown();

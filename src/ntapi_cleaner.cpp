@@ -17,6 +17,7 @@
 #include <atomic>
 #include <thread>
 #include <mutex>
+#include <memory>
 #include <cstring>
 
 namespace smm {
@@ -40,6 +41,136 @@ constexpr ULONG MemoryPurgeLowPriorityStandbyList   = 5;
 constexpr ULONG SystemStoreTrimRequest    = 21;
 constexpr ULONG MemCompressionInfoRequest = 22;
 constexpr ULONG ProcessQuotaLimits        = 1;
+constexpr ULONG SystemPoolTagInformation  = 22;  // 0x16
+
+struct SMM_SYSTEM_POOLTAG {
+    UCHAR  Tag[4];
+    ULONG  PagedAllocs;
+    ULONG  PagedFrees;
+    SIZE_T PagedUsed;
+    ULONG  NonPagedAllocs;
+    ULONG  NonPagedFrees;
+    SIZE_T NonPagedUsed;
+};
+static_assert(sizeof(SMM_SYSTEM_POOLTAG) == 40);
+
+struct SMM_SYSTEM_POOLTAG_INFORMATION {
+    ULONG Count;
+    SMM_SYSTEM_POOLTAG TagInfo[1];
+};
+
+struct SMM_MEMORY_RANGE_ENTRY {
+    PVOID  VirtualAddress;
+    SIZE_T NumberOfBytes;
+};
+using PFN_PrefetchVirtualMemory = BOOL(WINAPI*)(HANDLE, ULONG_PTR, SMM_MEMORY_RANGE_ENTRY*, ULONG);
+
+struct ExcludedRewarmState {
+    DWORD pid = 0;
+    std::wstring name;
+    HANDLE hProc = nullptr;
+    uint64_t ws_before = 0;
+    std::vector<SMM_MEMORY_RANGE_ENTRY> ranges;
+};
+
+static PFN_PrefetchVirtualMemory GetPrefetchVirtualMemoryFn() {
+    static PFN_PrefetchVirtualMemory fn = []() -> PFN_PrefetchVirtualMemory {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        return k32 ? reinterpret_cast<PFN_PrefetchVirtualMemory>(GetProcAddress(k32, "PrefetchVirtualMemory")) : nullptr;
+    }();
+    return fn;
+}
+
+static void CaptureExcludedHotRanges(const std::vector<std::pair<DWORD, std::wstring>>& excl_running,
+                                     std::vector<ExcludedRewarmState>& out_states) {
+    out_states.clear();
+    out_states.reserve(excl_running.size());
+    constexpr SIZE_T kMaxBytesPerProc = 512ULL * 1024ULL * 1024ULL;
+    constexpr size_t kMaxRangesPerProc = 2048;
+
+    for (const auto& ep : excl_running) {
+        HANDLE hP = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_SET_QUOTA, FALSE, ep.first);
+        if (!hP) hP = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, ep.first);
+        if (!hP) continue;
+
+        ExcludedRewarmState st{};
+        st.pid = ep.first;
+        st.name = ep.second;
+        st.hProc = hP;
+        PROCESS_MEMORY_COUNTERS pmc{};
+        if (GetProcessMemoryInfo(hP, &pmc, sizeof(pmc))) st.ws_before = pmc.WorkingSetSize;
+
+        uintptr_t addr = 0;
+        SIZE_T totalBytes = 0;
+        MEMORY_BASIC_INFORMATION mbi{};
+        while (st.ranges.size() < kMaxRangesPerProc && totalBytes < kMaxBytesPerProc &&
+               VirtualQueryEx(hP, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == sizeof(mbi)) {
+            uintptr_t nextAddr = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            if (nextAddr <= addr) break;
+            addr = nextAddr;
+            if (mbi.State == MEM_COMMIT && mbi.RegionSize > 0 &&
+                !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+                (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY))) {
+                SIZE_T take = std::min<SIZE_T>(mbi.RegionSize, kMaxBytesPerProc - totalBytes);
+                if (take > 0) {
+                    st.ranges.push_back({ mbi.BaseAddress, take });
+                    totalBytes += take;
+                }
+            }
+        }
+        out_states.push_back(std::move(st));
+    }
+}
+
+static void RewarmExcludedProcesses(std::vector<ExcludedRewarmState>& states) {
+    auto fnPrefetch = GetPrefetchVirtualMemoryFn();
+    constexpr SIZE_T kChunkBytes = 1024ULL * 1024ULL; // 1 MB reusable scratch buffer for zero-I/O soft-faults
+    std::vector<uint8_t> scratch(kChunkBytes);
+    for (auto& st : states) {
+        if (!st.hProc) continue;
+        PROCESS_MEMORY_COUNTERS pmcR0{};
+        uint64_t ws_after_r0 = 0;
+        if (GetProcessMemoryInfo(st.hProc, &pmcR0, sizeof(pmcR0))) ws_after_r0 = pmcR0.WorkingSetSize;
+
+        // 1. Hint OS prefetcher for file-backed/image ranges
+        if (fnPrefetch && !st.ranges.empty()) {
+            fnPrefetch(st.hProc, static_cast<ULONG_PTR>(st.ranges.size()), st.ranges.data(), 0);
+        }
+        // 2. Deterministic KeStackAttachProcess soft-fault Re-Warm via ReadProcessMemory:
+        //    pulls private & image pages straight back from Standby/Transition into active Working Set with 0 disk I/O!
+        SIZE_T totalTouched = 0;
+        for (const auto& rg : st.ranges) {
+            uintptr_t cur = reinterpret_cast<uintptr_t>(rg.VirtualAddress);
+            SIZE_T rem = rg.NumberOfBytes;
+            while (rem > 0) {
+                SIZE_T chunk = std::min<SIZE_T>(rem, kChunkBytes);
+                SIZE_T got = 0;
+                if (ReadProcessMemory(st.hProc, reinterpret_cast<LPCVOID>(cur), scratch.data(), chunk, &got)) {
+                    totalTouched += got;
+                }
+                cur += chunk;
+                rem -= chunk;
+            }
+        }
+
+        PROCESS_MEMORY_COUNTERS pmcRw{};
+        uint64_t ws_after_rw = ws_after_r0;
+        if (GetProcessMemoryInfo(st.hProc, &pmcRw, sizeof(pmcRw))) ws_after_rw = pmcRw.WorkingSetSize;
+
+        double pct = (st.ws_before > 0) ? (100.0 * static_cast<double>(ws_after_rw) / static_cast<double>(st.ws_before)) : 100.0;
+        std::wostringstream oss;
+        oss << L"Ring-0 Soft-Fault Re-Warm Shield [" << st.name << L" PID=" << st.pid << L"] ranges=" << st.ranges.size()
+            << L" touched=" << FormatBytes(static_cast<int64_t>(totalTouched))
+            << L" BeforeWS=" << FormatBytes(static_cast<int64_t>(st.ws_before))
+            << L" -> AfterRing0=" << FormatBytes(static_cast<int64_t>(ws_after_r0))
+            << L" -> AfterRewarm=" << FormatBytes(static_cast<int64_t>(ws_after_rw))
+            << L" (Retained=" << std::fixed << std::setprecision(1) << pct << L"%)";
+        LogEvent(LogLevel::INFO, L"EXCLUSION_SHIELD", oss.str());
+        CloseHandle(st.hProc);
+        st.hProc = nullptr;
+    }
+    states.clear();
+}
 
 struct SMM_SYSTEM_FILECACHE_INFORMATION {
     SIZE_T CurrentSize;
@@ -222,40 +353,49 @@ int ParallelTrimProcesses(std::vector<PidEntry>& entries, int& failed_out) {
     if (entries.empty()) return 0;
     auto t0 = std::chrono::steady_clock::now();
     unsigned int hw = std::thread::hardware_concurrency();
-    int maxWorkers = std::clamp(static_cast<int>(hw > 0 ? hw * 2 : 8), 8, 16);
-    constexpr int kMaxWorkersCap = 16;
+    // v9.1.0 Anti-Stutter Pacing: 4-8 low-priority background workers prevent PFN-lock & CPU starvation of games/recorders
+    int maxWorkers = std::clamp(static_cast<int>(hw > 0 ? hw : 4), 4, 8);
+    constexpr int kMaxWorkersCap = 8;
     const bool traceMetrics = (GetActiveLogLevel() == LogLevel::TRACE);
-    std::atomic<size_t> next_idx{0};
-    std::atomic<int> trimmed{0};
-    std::atomic<int> failed{0};
-
     struct WorkCtx {
-        std::vector<PidEntry>* entries;
-        std::atomic<size_t>* next_idx;
-        std::atomic<int>* trimmed;
-        std::atomic<int>* failed;
-        bool traceMetrics;
-    } ctx{ &entries, &next_idx, &trimmed, &failed, traceMetrics };
+        std::vector<PidEntry> entries;
+        std::atomic<size_t> next_idx{0};
+        std::atomic<int> trimmed{0};
+        std::atomic<int> failed{0};
+        std::atomic<bool> cancel{false};
+        bool traceMetrics = false;
+    };
+    auto ctx = std::make_shared<WorkCtx>();
+    ctx->entries = entries;
+    ctx->traceMetrics = traceMetrics;
 
     HANDLE threads[kMaxWorkersCap] = {};
-    int active = std::min(maxWorkers, static_cast<int>(entries.size()));
+    int active = std::min(maxWorkers, static_cast<int>(ctx->entries.size()));
     for (int t = 0; t < active; ++t) {
+        auto* holder = new std::shared_ptr<WorkCtx>(ctx);
         threads[t] = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+            std::shared_ptr<WorkCtx> c;
+            {
+                auto* h = static_cast<std::shared_ptr<WorkCtx>*>(p);
+                c = *h;
+                delete h;
+            }
             try {
-                auto* c = static_cast<WorkCtx*>(p);
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 ScopedThreadAuthority auth;
                 const DWORD access = c->traceMetrics
                     ? (PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION)
                     : PROCESS_SET_QUOTA;
+                size_t localCount = 0;
                 for (;;) {
-                    if (g_cleaner_shutdown.load(std::memory_order_relaxed)) break;
-                    size_t i = c->next_idx->fetch_add(1, std::memory_order_relaxed);
-                    if (i >= c->entries->size()) break;
-                    auto& e = (*c->entries)[i];
+                    if (g_cleaner_shutdown.load(std::memory_order_relaxed) || c->cancel.load(std::memory_order_relaxed)) break;
+                    size_t i = c->next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= c->entries.size()) break;
+                    if ((++localCount & 0x0F) == 0) SwitchToThread();
+                    auto& e = c->entries[i];
                     HANDLE hP = OpenProcess(access, FALSE, e.pid);
                     if (!hP) hP = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, FALSE, e.pid);
-                    if (!hP) { c->failed->fetch_add(1, std::memory_order_relaxed); continue; }
+                    if (!hP) { c->failed.fetch_add(1, std::memory_order_relaxed); continue; }
                     if (c->traceMetrics) {
                         PROCESS_MEMORY_COUNTERS pmc0{};
                         if (GetProcessMemoryInfo(hP, &pmc0, sizeof(pmc0))) e.ws_before = pmc0.WorkingSetSize;
@@ -269,20 +409,25 @@ int ParallelTrimProcesses(std::vector<PidEntry>& entries, int& failed_out) {
                     }
                     e.ok = ok;
                     CloseHandle(hP);
-                    if (ok) c->trimmed->fetch_add(1, std::memory_order_relaxed);
-                    else    c->failed->fetch_add(1, std::memory_order_relaxed);
+                    if (ok) c->trimmed.fetch_add(1, std::memory_order_relaxed);
+                    else    c->failed.fetch_add(1, std::memory_order_relaxed);
                 }
             } catch (...) {}
             return 0;
-        }, &ctx, 0, nullptr);
+        }, holder, 0, nullptr);
+        if (!threads[t]) delete holder;
     }
+    bool allDone = true;
     for (int t = 0; t < active; ++t) {
         if (threads[t]) {
-            WaitForSingleObject(threads[t], 3000);
+            if (WaitForSingleObject(threads[t], 2500) != WAIT_OBJECT_0) allDone = false;
             CloseHandle(threads[t]);
         }
     }
-    failed_out = failed.load();
+    ctx->cancel.store(true, std::memory_order_relaxed);
+    if (allDone) entries = ctx->entries;
+    failed_out = ctx->failed.load();
+    auto& trimmed = ctx->trimmed;
     double ms = ElapsedMs(t0);
 
     // Log Top-5 biggest freed & Top-5 largest remaining working sets at TRACE level
@@ -934,6 +1079,8 @@ static void QueryProcessTokenMetaSI(HANDLE hProc, ProcessItem& item) {
 }
 
 std::vector<ProcessItem> EnumerateProcessesHierarchical() {
+    static std::mutex enum_mtx;
+    std::lock_guard<std::mutex> enum_lk(enum_mtx);
     static std::unordered_map<DWORD, ULONGLONG> prev_proc_time;
     struct PrevIo { uint64_t r = 0; uint64_t w = 0; uint64_t o = 0; };
     static std::unordered_map<DWORD, PrevIo> prev_io_map;
@@ -1300,13 +1447,19 @@ static void FlushMountedVolumesParallel(int& flushed_out, int& attempted_out) {
                 if (g_cleaner_shutdown.load(std::memory_order_relaxed)) return;
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 bool ok = false;
-                {
-                    ScopedThreadAuthority volAuth;
-                    ok = tryFlushWithFlags(vf.first, vf.second, L"SYSTEM", GENERIC_WRITE, FILE_FLAG_BACKUP_SEMANTICS);
-                }
-                if (!ok) {
+                bool preferAdmin = (vf.second == L"FAT32" || vf.second == L"exFAT" || vf.second == L"FAT");
+                if (preferAdmin) {
                     ok = tryFlushWithFlags(vf.first, vf.second, L"ADMIN", GENERIC_WRITE, FILE_FLAG_BACKUP_SEMANTICS);
+                } else {
+                    {
+                        ScopedThreadAuthority volAuth;
+                        ok = tryFlushWithFlags(vf.first, vf.second, L"SYSTEM", GENERIC_WRITE, FILE_FLAG_BACKUP_SEMANTICS);
+                    }
+                    if (!ok) {
+                        ok = tryFlushWithFlags(vf.first, vf.second, L"ADMIN", GENERIC_WRITE, FILE_FLAG_BACKUP_SEMANTICS);
+                    }
                 }
+
                 if (ok) parFlushed.fetch_add(1, std::memory_order_relaxed);
             } catch (...) {}
         });
@@ -1589,10 +1742,20 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
         }
 
         if ((!has_running_excluded || force_ring0_ws) && nt.NtSetSystemInformation) {
-            rr.name = L"Working Set (Ring-0 MemoryEmptyWorkingSets)";
+            rr.name = has_running_excluded
+                ? L"Working Set (Ring-0 + Re-Warm Shield)"
+                : L"Working Set (Ring-0 MemoryEmptyWorkingSets)";
+            std::vector<ExcludedRewarmState> rewarmStates;
+            if (has_running_excluded && force_ring0_ws) {
+                CaptureExcludedHotRanges(excluded_running, rewarmStates);
+            }
             ULONG cmd = MemoryEmptyWorkingSets;
             kst = nt.NtSetSystemInformation(SystemMemoryListInformation, &cmd, sizeof(cmd));
             LogEvent(LogLevel::TRACE, L"NTAPI", L"MemoryEmptyWorkingSets NTSTATUS=" + FormatHexStatus(kst));
+            // Immediately soft-fault excluded processes' hot pages back from Standby/Transition BEFORE Standby Purge!
+            if (!rewarmStates.empty()) {
+                RewarmExcludedProcesses(rewarmStates);
+            }
             // Only fall back to per-process trim if Ring-0 failed (eliminates redundant double-sweep!)
             if (kst != SMM_STATUS_SUCCESS) {
                 int failed_trim = 0;
@@ -1600,7 +1763,9 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                 trimmed = ParallelTrimProcesses(pids, failed_trim);
             }
             rr.detail = (kst == SMM_STATUS_SUCCESS)
-                ? (has_running_excluded ? L"Ring-0 MemoryEmptyWorkingSets OK (override enabled)" : L"Ring-0 MemoryEmptyWorkingSets OK (0x00000000)")
+                ? (has_running_excluded
+                    ? (L"Ring-0 MemoryEmptyWorkingSets + Re-Warm Shield OK (" + std::to_wstring(excluded_running.size()) + L" protected)")
+                    : L"Ring-0 MemoryEmptyWorkingSets OK (0x00000000)")
                 : (L"Fallback ParallelTrim: " + std::to_wstring(trimmed) + L" procs (" + std::to_wstring(skipped) + L" excluded)");
         } else {
             rr.name = L"Working Set (Exclusion-Safe Parallel Trim)";
@@ -1787,19 +1952,8 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                         bg_rerun.store(false);
                         if (g_cleaner_shutdown.load(std::memory_order_relaxed)) break;
                         auto tBg0 = std::chrono::steady_clock::now();
-                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-
-                        // 1. CombinePhysicalMemory (0x82) — pure RAM scan, zero disk I/O
-                        if ((m & REDUCT_COMBINE_MEMORY_LISTS) && ntBg.NtSetSystemInformation) {
-                            auto tCb0 = std::chrono::steady_clock::now();
-                            bgNotify(9, 1);
-                            SMM_MEMORY_COMBINE_INFORMATION_EX cb{};
-                            NTSTATUS_T stc = ntBg.NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, &cb, sizeof(cb));
-                            double cbMs = ElapsedMs(tCb0);
-                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"CombinePhysicalMemory NTSTATUS=" + FormatHexStatus(stc) +
-                                     L" Pages=" + std::to_wstring(cb.PagesCombined) + L" (" + std::to_wstring(static_cast<int>(cbMs)) + L" ms)");
-                            bgNotify(9, 2, cbMs);
-                        }
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                        Sleep(150);
 
                         // Anti-Thrash Cooldown Guard (#12): prevent disk-flush storms when user hammers Quick Clean rapidly
                         uint64_t nowMs = GetTickCount64();
@@ -1811,14 +1965,53 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                             LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"Anti-Thrash cooldown active (<3s since last disk flush) — skipped redundant Registry/VolFlush/Modified storm.");
                         }
 
-                        // 2. Parallel RegistryCache (0x9B) + ModifiedFileCache VolFlush (0x080) asynchronously in background
+                        // Stage 1: CombinePhysicalMemory (RAM-only, ~80ms, zero disk stall)
+                        if ((m & REDUCT_COMBINE_MEMORY_LISTS) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
+                            auto tCb0 = std::chrono::steady_clock::now();
+                            bgNotify(9, 1);
+                            SMM_MEMORY_COMBINE_INFORMATION_EX cb{};
+                            NTSTATUS_T stc = ntBg.NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, &cb, sizeof(cb));
+                            double cbMs = ElapsedMs(tCb0);
+                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"CombinePhysicalMemory NTSTATUS=" + FormatHexStatus(stc) +
+                                     L" Pages=" + std::to_wstring(cb.PagesCombined) + L" (" + std::to_wstring(static_cast<int>(cbMs)) + L" ms)");
+                            bgNotify(9, 2, cbMs);
+                        }
+
+                        // Stage 2: Flush ModifiedPageList BEFORE VolFlush (eliminates 3.5-5.6s serial VolFlush stall!)
+                        if ((m & REDUCT_MODIFIED_LIST) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
+                            auto tMod0 = std::chrono::steady_clock::now();
+                            bgNotify(8, 1);
+                            if (allowDiskFlush) {
+                                uint64_t prevMod = QueryMemoryStats().modified_bytes;
+                                for (int dp = 0; dp < 2 && !g_cleaner_shutdown.load(std::memory_order_relaxed); ++dp) {
+                                    if (dp > 0) Sleep(50);
+                                    ULONG c3 = MemoryFlushModifiedList;
+                                    NTSTATUS_T st3 = ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c3, sizeof(c3));
+                                    LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"[Pass " + std::to_wstring(dp + 1) + L"] MemoryFlushModifiedList NTSTATUS=" + FormatHexStatus(st3));
+                                    if (m & REDUCT_COMPRESSION_STORE) {
+                                        int cp = 0; SIZE_T cpages = 0; DWORD cpid = 0; NTSTATUS_T cst = 0;
+                                        TrimCompressionStoreQuick(L"BG_DRAIN", 1, 100.0, cp, cpages, cpid, cst);
+                                    }
+                                    if (m & REDUCT_STANDBY_LIST) {
+                                        ULONG c4 = MemoryPurgeStandbyList;
+                                        ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c4, sizeof(c4));
+                                    }
+                                    uint64_t curMod = QueryMemoryStats().modified_bytes;
+                                    if (curMod < 256ULL * 1024 * 1024 || (dp > 0 && curMod + (48ULL * 1024 * 1024) >= prevMod)) break;
+                                    prevMod = curMod;
+                                }
+                            }
+                            bgNotify(8, 2, ElapsedMs(tMod0));
+                        }
+
+                        // Stage 3: Parallel RegistryReconciliation (0x9B) + VolFlush (0x080, FAT32 ADMIN-direct)
                         if (allowDiskFlush && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
                             std::thread thReg, thVol;
                             if ((m & REDUCT_REGISTRY_CACHE) && ntBg.NtSetSystemInformation) {
                                 bgNotify(2, 1);
                                 thReg = std::thread([&]() {
                                     try {
-                                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
                                         ScopedThreadAuthority rAuth;
                                         auto tr0 = std::chrono::steady_clock::now();
                                         NTSTATUS_T str = ntBg.NtSetSystemInformation(SystemRegistryReconciliationInformation, nullptr, 0);
@@ -1848,33 +2041,8 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                             if (m & REDUCT_MODIFIED_FILE_CACHE) bgNotify(4, 2, 0.0);
                         }
 
-                        // 3. ModifiedPageList (0x010) + Final Residual Standby Mop-Up
-                        if ((m & REDUCT_MODIFIED_LIST) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
-                            auto tMod0 = std::chrono::steady_clock::now();
-                            bgNotify(8, 1);
-                            if (allowDiskFlush) {
-                                uint64_t prevMod = QueryMemoryStats().modified_bytes;
-                                for (int dp = 0; dp < 2 && !g_cleaner_shutdown.load(std::memory_order_relaxed); ++dp) {
-                                    if (dp > 0) Sleep(60);
-                                    if (m & REDUCT_COMPRESSION_STORE) {
-                                        int cp = 0; SIZE_T cpages = 0; DWORD cpid = 0; NTSTATUS_T cst = 0;
-                                        TrimCompressionStoreQuick(L"BG_DRAIN", 1, 120.0, cp, cpages, cpid, cst);
-                                    }
-                                    ULONG c3 = MemoryFlushModifiedList;
-                                    NTSTATUS_T st3 = ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c3, sizeof(c3));
-                                    LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"[Pass " + std::to_wstring(dp + 1) + L"] MemoryFlushModifiedList NTSTATUS=" + FormatHexStatus(st3));
-                                    if (m & REDUCT_STANDBY_LIST) {
-                                        ULONG c4 = MemoryPurgeStandbyList;
-                                        ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c4, sizeof(c4));
-                                    }
-                                    uint64_t curMod = QueryMemoryStats().modified_bytes;
-                                    if (curMod < 128ULL * 1024 * 1024 || (dp > 0 && curMod + (32ULL * 1024 * 1024) >= prevMod)) break;
-                                    prevMod = curMod;
-                                }
-                            }
-                            bgNotify(8, 2, ElapsedMs(tMod0));
-                        } else if (allowDiskFlush && (m & REDUCT_STANDBY_LIST) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
-                            // Residual Standby Mop-Up after Registry/VolFlush even when ModifiedList wasn't checked
+                        // Final residual Standby mop-up
+                        if (allowDiskFlush && (m & REDUCT_STANDBY_LIST) && ntBg.NtSetSystemInformation && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
                             ULONG c4 = MemoryPurgeStandbyList;
                             ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c4, sizeof(c4));
                         }
@@ -2167,6 +2335,185 @@ std::wstring CurrentTimestampStr() {
         << std::setw(4) << st.wYear << L"-" << std::setw(2) << st.wMonth << L"-" << std::setw(2) << st.wDay
         << L" " << std::setw(2) << st.wHour << L":" << std::setw(2) << st.wMinute << L":" << std::setw(2) << st.wSecond;
     return oss.str();
+}
+
+
+// ============================================================================
+// Built-in Kernel Pool & Handle Leak Hunter Engine (v9.1.0)
+// ============================================================================
+namespace {
+struct HandleBaseline {
+    uint32_t handles = 0;
+    uint64_t ts_ms   = 0;
+};
+std::mutex g_leak_baseline_mtx;
+std::unordered_map<DWORD, HandleBaseline> g_leak_baselines;
+
+std::wstring LookupPoolTagHint(const std::string& tag) {
+    static const std::unordered_map<std::string, const wchar_t*> kHints = {
+        {"FMfn", L"FltMgr File Name Cache (AV/Filter Driver)"},
+        {"FMsl", L"FltMgr Stream List Context"},
+        {"Ntff", L"NTFS File Control Block (FCB)"},
+        {"Ntfx", L"NTFS Stream Context"},
+        {"NtFs", L"NTFS File System Metadata"},
+        {"File", L"I/O Manager File Objects (Handle Leak Indicator)"},
+        {"Irp ", L"I/O Request Packets (Driver IRP Leak)"},
+        {"Thre", L"Kernel Thread Objects (Thread Leak)"},
+        {"Proc", L"Kernel Process Objects (Zombie Process Handles)"},
+        {"Even", L"Kernel Event Objects (Event Handle Leak)"},
+        {"Muta", L"Kernel Mutant/Mutex Objects"},
+        {"Sema", L"Kernel Semaphore Objects"},
+        {"Sect", L"Memory Section / Mapped File Objects"},
+        {"Toke", L"Security Token Objects (Token Handle Leak)"},
+        {"CM31", L"Registry Hive / Key Cache (Configuration Manager)"},
+        {"CM25", L"Registry Key Control Blocks (KCB)"},
+        {"MmSt", L"Memory Manager Section Prototype PTEs"},
+        {"MmCi", L"Memory Manager Control Areas"},
+        {"MmCa", L"Memory Manager Control Area"},
+        {"Mdl ", L"Memory Descriptor Lists (DMA / I/O)"},
+        {"AfdE", L"Ancillary Function Driver (Winsock/Socket Leak)"},
+        {"AfdC", L"AFD Network Connection Blocks"},
+        {"Ndis", L"NDIS Network Driver Pool"},
+        {"Tdx ", L"Transport Driver Interface / TCP-IP"},
+        {"TcpE", L"TCP/IP Endpoint Blocks"},
+        {"Wfp ", L"Windows Filtering Platform (Firewall/VPN)"},
+        {"ConT", L"Console / Terminal Host"},
+        {"EtwB", L"ETW Event Tracing Buffers"},
+        {"EtwD", L"ETW Tracing Data"},
+        {"DxgK", L"DirectX Graphics Kernel (GPU Driver)"},
+        {"dxgk", L"DirectX Graphics Kernel (GPU Driver)"},
+        {"Vid ", L"Hyper-V / Video Driver Pool"},
+        {"NVRM", L"NVIDIA Display Driver Kernel Pool"},
+        {"Pool", L"Executive Pool Metadata"},
+        {"ObNm", L"Object Manager Name Buffers"},
+        {"ObHd", L"Object Manager Handle Table"},
+        {"ALPC", L"ALPC Inter-Process Communication Ports"},
+        {"IoNm", L"I/O Manager Device/File Name"},
+        {"SeSd", L"Security Descriptor Cache"},
+        {"CcSc", L"Cache Manager Shared Cache Map"},
+        {"CcVa", L"Cache Manager Virtual Address Control"},
+    };
+    auto it = kHints.find(tag);
+    if (it != kHints.end()) return it->second;
+    if (tag.rfind("Nt", 0) == 0) return L"NTFS / Kernel Subsystem";
+    if (tag.rfind("Mm", 0) == 0) return L"Windows Memory Manager";
+    if (tag.rfind("CM", 0) == 0) return L"Registry / Configuration Manager";
+    if (tag.rfind("FM", 0) == 0) return L"File System Filter Manager";
+    if (tag.rfind("Cc", 0) == 0) return L"Windows Cache Manager";
+    if (tag.rfind("Ob", 0) == 0) return L"Kernel Object Manager";
+    if (tag.rfind("Io", 0) == 0) return L"Windows I/O Manager";
+    if (tag.rfind("Se", 0) == 0) return L"Security Reference Monitor";
+    if (tag.rfind("NV", 0) == 0 || tag.rfind("Nv", 0) == 0) return L"NVIDIA Kernel Driver";
+    return L"Kernel / Third-Party Driver Pool";
+}
+} // namespace
+
+void ResetLeakHunterBaseline() {
+    std::lock_guard<std::mutex> lk(g_leak_baseline_mtx);
+    g_leak_baselines.clear();
+    LogEvent(LogLevel::INFO, L"LEAK_HUNTER", L"Reset handle-growth baseline snapshot.");
+}
+
+bool TrimSystemFileCacheOnly() {
+    auto& nt = GetNtApi();
+    if (!nt.NtSetSystemInformation) return false;
+    ScopedThreadAuthority auth;
+    SMM_SYSTEM_FILECACHE_INFORMATION fc{};
+    fc.MinimumWorkingSet = static_cast<SIZE_T>(-1);
+    fc.MaximumWorkingSet = static_cast<SIZE_T>(-1);
+    NTSTATUS_T st = nt.NtSetSystemInformation(SystemFileCacheInformationEx, &fc, sizeof(fc));
+    LogEvent(LogLevel::INFO, L"LEAK_HUNTER", L"TrimSystemFileCacheOnly NTSTATUS=" + FormatHexStatus(st));
+    return (st == SMM_STATUS_SUCCESS);
+}
+
+KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs, size_t max_tags) {
+    KernelLeakSnapshot snap{};
+    MemoryStats ms = QueryMemoryStats();
+    snap.total_handles         = ms.handle_count;
+    snap.kernel_paged_bytes    = ms.kernel_paged;
+    snap.kernel_nonpaged_bytes = ms.kernel_nonpaged;
+
+    // 1. Enumerate live processes and track handle counts + growth rate
+    auto procs = EnumerateProcessesHierarchical();
+    uint64_t nowMs = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(g_leak_baseline_mtx);
+        std::unordered_set<DWORD> alivePids;
+        alivePids.reserve(procs.size());
+        for (const auto& pr : procs) {
+            alivePids.insert(pr.pid);
+            auto it = g_leak_baselines.find(pr.pid);
+            if (it == g_leak_baselines.end()) {
+                g_leak_baselines[pr.pid] = { pr.handles, nowMs };
+            }
+            const auto& base = g_leak_baselines[pr.pid];
+            HandleLeakEntry he{};
+            he.pid           = pr.pid;
+            he.name          = pr.name;
+            he.exe_path      = pr.exe_path;
+            he.handle_count  = pr.handles;
+            he.handle_delta  = static_cast<int32_t>(pr.handles) - static_cast<int32_t>(base.handles);
+            double mins      = std::max(0.05, static_cast<double>(nowMs - base.ts_ms) / 60000.0);
+            he.handles_per_min = (nowMs > base.ts_ms + 3000ULL) ? (static_cast<double>(he.handle_delta) / mins) : 0.0;
+            he.nonpaged_pool = pr.nonpaged_pool;
+            he.paged_pool    = pr.paged_pool;
+            he.private_bytes = pr.private_bytes;
+            he.is_protected  = IsProtectedSystemProcess(pr.pid);
+            snap.top_handle_procs.push_back(std::move(he));
+        }
+        for (auto it = g_leak_baselines.begin(); it != g_leak_baselines.end(); ) {
+            if (alivePids.find(it->first) == alivePids.end()) it = g_leak_baselines.erase(it);
+            else ++it;
+        }
+    }
+    std::sort(snap.top_handle_procs.begin(), snap.top_handle_procs.end(),
+              [](const HandleLeakEntry& a, const HandleLeakEntry& b) {
+                  if (a.handle_count != b.handle_count) return a.handle_count > b.handle_count;
+                  return a.nonpaged_pool > b.nonpaged_pool;
+              });
+    if (snap.top_handle_procs.size() > max_procs) snap.top_handle_procs.resize(max_procs);
+
+    // 2. Query Ring-0 SystemPoolTagInformation (0x16)
+    auto& nt = GetNtApi();
+    if (nt.NtQuerySystemInformation) {
+        ULONG bufSz = 512 * 1024;
+        std::vector<uint8_t> buf(bufSz);
+        ULONG retLen = 0;
+        NTSTATUS_T st = nt.NtQuerySystemInformation(SystemPoolTagInformation, buf.data(), bufSz, &retLen);
+        if (st == static_cast<NTSTATUS_T>(0xC0000004L) && retLen > bufSz && retLen < 64U * 1024U * 1024U) {
+            buf.resize(retLen + 65536);
+            st = nt.NtQuerySystemInformation(SystemPoolTagInformation, buf.data(), static_cast<ULONG>(buf.size()), &retLen);
+        }
+        if (st == SMM_STATUS_SUCCESS && retLen >= offsetof(SMM_SYSTEM_POOLTAG_INFORMATION, TagInfo)) {
+            auto* info = reinterpret_cast<const SMM_SYSTEM_POOLTAG_INFORMATION*>(buf.data());
+            ULONG maxFit = static_cast<ULONG>((retLen - offsetof(SMM_SYSTEM_POOLTAG_INFORMATION, TagInfo)) / sizeof(SMM_SYSTEM_POOLTAG));
+            ULONG cnt = std::min(info->Count, maxFit);
+            snap.top_pool_tags.reserve(cnt);
+            for (ULONG i = 0; i < cnt; ++i) {
+                const auto& t = info->TagInfo[i];
+                if (t.PagedUsed == 0 && t.NonPagedUsed == 0) continue;
+                std::string rawTag(4, ' ');
+                for (int k = 0; k < 4; ++k) {
+                    char ch = static_cast<char>(t.Tag[k]);
+                    rawTag[k] = (ch >= 32 && ch <= 126) ? ch : '.';
+                }
+                PoolTagEntry pe{};
+                pe.tag = std::wstring(rawTag.begin(), rawTag.end());
+                pe.paged_bytes     = static_cast<uint64_t>(t.PagedUsed);
+                pe.nonpaged_bytes  = static_cast<uint64_t>(t.NonPagedUsed);
+                pe.paged_allocs    = (t.PagedAllocs >= t.PagedFrees) ? (t.PagedAllocs - t.PagedFrees) : 0;
+                pe.nonpaged_allocs = (t.NonPagedAllocs >= t.NonPagedFrees) ? (t.NonPagedAllocs - t.NonPagedFrees) : 0;
+                pe.subsystem_hint  = LookupPoolTagHint(rawTag);
+                snap.top_pool_tags.push_back(std::move(pe));
+            }
+            std::sort(snap.top_pool_tags.begin(), snap.top_pool_tags.end(),
+                      [](const PoolTagEntry& a, const PoolTagEntry& b) {
+                          return (a.nonpaged_bytes + a.paged_bytes) > (b.nonpaged_bytes + b.paged_bytes);
+                      });
+            if (snap.top_pool_tags.size() > max_tags) snap.top_pool_tags.resize(max_tags);
+        }
+    }
+    return snap;
 }
 
 } // namespace smm

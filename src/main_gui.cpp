@@ -30,7 +30,8 @@ namespace {
 
 constexpr UINT WM_TRAYICON       = WM_APP + 1;
 constexpr UINT WM_CLEAN_COMPLETE = WM_APP + 2;
-constexpr UINT WM_BG_DRAIN_DONE   = WM_APP + 3;
+constexpr UINT WM_BG_DRAIN_DONE      = WM_APP + 3;
+constexpr UINT WM_STARTUP_DATA_READY = WM_APP + 5;
 constexpr UINT WM_REGION_PROGRESS = WM_APP + 4;
 constexpr UINT TIMER_CLEAN_COUNTDOWN = 109;
 constexpr UINT TIMER_PERF_60FPS      = 110;
@@ -62,7 +63,7 @@ constexpr COLORREF COL_ORANGE    = RGB(240, 136, 62);  // #F0883E
 constexpr COLORREF COL_RED       = RGB(218, 54, 51);   // #DA3633
 constexpr COLORREF COL_RED_LT    = RGB(255, 123, 114); // #FF7B72
 
-constexpr int NUM_TABS            = 7;
+constexpr int NUM_TABS            = 8;
 constexpr int IDC_TAB_BASE        = 1000;
 constexpr int IDC_BTN_QUICK_CLEAN = 1101;
 constexpr int IDC_CHK_AUTOCLEAN   = 1102;
@@ -149,6 +150,9 @@ constexpr int IDC_CHK_AUTH_STARTUP  = 1631;
 constexpr int IDC_CHK_SKIP_FULLSCR  = 1632;
 constexpr int IDC_CHK_GLOBAL_HOTKEY = 1633;
 constexpr int IDC_CHK_FORCE_RING0_WS   = IDC_CHK_GLOBAL_HOTKEY + 1;
+constexpr int IDC_COMBO_HOTKEY_MOD     = 1635;
+constexpr int IDC_COMBO_HOTKEY_KEY     = 1636;
+constexpr int IDC_BTN_APPLY_HOTKEY     = 1637;
 
 constexpr int IDC_BTN_OPEN_ROOT     = 1640;
 constexpr int IDC_BTN_SAVE_SETTINGS = 1641;
@@ -161,6 +165,15 @@ constexpr int IDC_BTN_LOG_REFRESH   = 1704;
 constexpr int IDC_BTN_LOG_CLEAR     = 1705;
 constexpr int IDC_BTN_LOG_FOLDER    = 1706;
 constexpr int IDC_EDIT_LOGS         = 1707;
+
+// Tab 7: Kernel Pool & Handle Leak Hunter (v9.1.0)
+constexpr int IDC_BTN_LEAK_SCAN     = 1801;
+constexpr int IDC_BTN_LEAK_RESET    = 1802;
+constexpr int IDC_BTN_LEAK_RESTART  = 1803;
+constexpr int IDC_BTN_LEAK_TRIMCACHE= 1804;
+constexpr int IDC_CHK_LEAK_WATCHDOG = 1805;
+constexpr int IDC_LIST_LEAK_PROCS   = 1806;
+constexpr int IDC_LIST_LEAK_POOLS   = 1807;
 
 // Context Menus
 constexpr int IDM_TRAY_SHOW         = 2001;
@@ -400,6 +413,9 @@ struct AppState {
     HWND chkAuthStartup  = nullptr;
     HWND chkSkipFullscr  = nullptr;
     HWND chkGlobalHotkey = nullptr;
+    HWND comboHotkeyMod  = nullptr;
+    HWND comboHotkeyKey  = nullptr;
+    HWND btnApplyHotkey  = nullptr;
 
     HWND btnOpenRoot     = nullptr;
     HWND btnSaveSettings = nullptr;
@@ -412,6 +428,16 @@ struct AppState {
     HWND btnLogClear     = nullptr;
     HWND btnLogFolder    = nullptr;
     HWND editLogs        = nullptr;
+
+    // Tab 7: Kernel Pool & Handle Leak Hunter
+    HWND btnLeakScan      = nullptr;
+    HWND btnLeakReset     = nullptr;
+    HWND btnLeakRestart   = nullptr;
+    HWND btnLeakTrimCache = nullptr;
+    HWND chkLeakWatchdog  = nullptr;
+    HWND listLeakProcs    = nullptr;
+    HWND listLeakPools    = nullptr;
+    KernelLeakSnapshot leak_snap{};
 
     NOTIFYICONDATAW nid{};
     HICON hTrayIcon = nullptr;
@@ -627,7 +653,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v9.0.0 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v9.1.0 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -647,9 +673,87 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     }
 }
 
-void SyncGlobalHotkey(HWND hwnd) {
+std::wstring FormatHotkeyLabel(uint32_t mods, uint32_t vk) {
+    std::wstring s;
+    if (mods & MOD_CONTROL) s += L"Ctrl+";
+    if (mods & MOD_ALT)     s += L"Alt+";
+    if (mods & MOD_SHIFT)   s += L"Shift+";
+    if (mods & MOD_WIN)     s += L"Win+";
+    if (vk >= VK_F1 && vk <= VK_F12) {
+        s += L"F" + std::to_wstring(vk - VK_F1 + 1);
+    } else if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+        s += static_cast<wchar_t>(vk);
+    } else if (vk == VK_HOME)   s += L"Home";
+    else if (vk == VK_END)      s += L"End";
+    else if (vk == VK_INSERT)   s += L"Insert";
+    else if (vk == VK_DELETE)   s += L"Delete";
+    else s += L"VK_" + std::to_wstring(vk);
+    return s;
+}
+
+bool SyncGlobalHotkey(HWND hwnd) {
     UnregisterHotKey(hwnd, HOTKEY_QUICK_CLEAN);
-    if (g.cfg.global_hotkey_enabled) RegisterHotKey(hwnd, HOTKEY_QUICK_CLEAN, MOD_CONTROL, VK_F1);
+    if (!g.cfg.global_hotkey_enabled) return true;
+    BOOL ok = RegisterHotKey(hwnd, HOTKEY_QUICK_CLEAN, g.cfg.global_hotkey_mods, g.cfg.global_hotkey_vk);
+    LogEvent(ok ? LogLevel::INFO : LogLevel::WARN, L"HOTKEY",
+             L"RegisterHotKey(" + FormatHotkeyLabel(g.cfg.global_hotkey_mods, g.cfg.global_hotkey_vk) +
+             L") -> " + (ok ? L"OK" : (L"FAILED GLE=" + std::to_wstring(GetLastError()))));
+    return ok != FALSE;
+}
+
+void RefreshLeakHunterUI() {
+    if (!g.listLeakProcs || !g.listLeakPools) return;
+    g.leak_snap = QueryKernelLeakSnapshot(60, 60);
+
+    SendMessageW(g.listLeakProcs, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(g.listLeakProcs);
+    for (size_t i = 0; i < g.leak_snap.top_handle_procs.size(); ++i) {
+        const auto& e = g.leak_snap.top_handle_procs[i];
+        LVITEMW it{}; it.mask = LVIF_TEXT | LVIF_PARAM;
+        it.iItem = static_cast<int>(i);
+        it.lParam = static_cast<LPARAM>(e.pid);
+        std::wstring nm = e.name;
+        it.pszText = nm.data();
+        int row = ListView_InsertItem(g.listLeakProcs, &it);
+        auto setSub = [&](int col, const std::wstring& val) {
+            std::wstring v = val;
+            ListView_SetItemText(g.listLeakProcs, row, col, v.data());
+        };
+        setSub(1, std::to_wstring(e.pid));
+        setSub(2, std::to_wstring(e.handle_count));
+        setSub(3, (e.handle_delta >= 0 ? L"+" : L"") + std::to_wstring(e.handle_delta));
+        std::wostringstream rss; rss << std::fixed << std::setprecision(1) << e.handles_per_min;
+        setSub(4, rss.str());
+        setSub(5, FormatBytes(static_cast<int64_t>(e.nonpaged_pool)));
+        setSub(6, FormatBytes(static_cast<int64_t>(e.paged_pool)));
+        std::wstring risk = e.is_protected ? L"OS Protected"
+            : (e.handle_count >= g.cfg.leak_handle_threshold ? L"HIGH LEAK"
+               : (e.handle_count >= 3000 ? L"Elevated" : L"Normal"));
+        setSub(7, risk);
+    }
+    SendMessageW(g.listLeakProcs, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g.listLeakProcs, nullptr, FALSE);
+
+    SendMessageW(g.listLeakPools, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(g.listLeakPools);
+    for (size_t i = 0; i < g.leak_snap.top_pool_tags.size(); ++i) {
+        const auto& pt = g.leak_snap.top_pool_tags[i];
+        LVITEMW it{}; it.mask = LVIF_TEXT;
+        it.iItem = static_cast<int>(i);
+        std::wstring tg = pt.tag;
+        it.pszText = tg.data();
+        int row = ListView_InsertItem(g.listLeakPools, &it);
+        auto setSub = [&](int col, const std::wstring& val) {
+            std::wstring v = val;
+            ListView_SetItemText(g.listLeakPools, row, col, v.data());
+        };
+        setSub(1, FormatBytes(static_cast<int64_t>(pt.nonpaged_bytes)));
+        setSub(2, FormatBytes(static_cast<int64_t>(pt.paged_bytes)));
+        setSub(3, std::to_wstring(pt.nonpaged_allocs + pt.paged_allocs));
+        setSub(4, pt.subsystem_hint);
+    }
+    SendMessageW(g.listLeakPools, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g.listLeakPools, nullptr, FALSE);
 }
 
 void HideIpPopupIfVisible() {
@@ -714,6 +818,7 @@ void StartAsyncClean(uint32_t mask, const std::wstring& source, bool is_manual) 
         if (MessageBoxW(g.hwnd, L"Execute RAM cleaning for all checked Parent Memory Regions?",
                         L"Confirm RAM Clean", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
     }
+    if (g.bg_drain_active) return;
     bool expected = false;
     if (!g.cleaning.compare_exchange_strong(expected, true)) return;
     g.last_clean_was_manual = is_manual;
@@ -1757,11 +1862,17 @@ void SwitchTab(int tab) {
     sw(g.chkPhysThresh, tab == 5); sw(g.editThreshold, tab == 5); sw(g.chkVirtThresh, tab == 5);
     sw(g.editVirtThresh, tab == 5); sw(g.comboRefreshRate, tab == 5); sw(g.chkFast1s, tab == 5); sw(g.chkAuthStartup, tab == 5);
     sw(g.chkSkipFullscr, tab == 5); sw(g.chkGlobalHotkey, tab == 5); sw(g.chkForceRing0Ws, tab == 5);
+    sw(g.comboHotkeyMod, tab == 5); sw(g.comboHotkeyKey, tab == 5); sw(g.btnApplyHotkey, tab == 5);
     sw(g.btnOpenRoot, tab == 5); sw(g.btnSaveSettings, tab == 5);
 
     sw(g.comboLogLevel, tab == 6); sw(g.comboLogEntity, tab == 6); sw(g.chkLogAutoScr, tab == 6);
     sw(g.btnLogRefresh, tab == 6); sw(g.btnLogClear, tab == 6); sw(g.btnLogFolder, tab == 6); sw(g.editLogs, tab == 6);
     if (tab == 6) RefreshFilteredLogs();
+
+    sw(g.btnLeakScan, tab == 7); sw(g.btnLeakReset, tab == 7); sw(g.btnLeakRestart, tab == 7);
+    sw(g.btnLeakTrimCache, tab == 7); sw(g.chkLeakWatchdog, tab == 7);
+    sw(g.listLeakProcs, tab == 7); sw(g.listLeakPools, tab == 7);
+    if (tab == 7) RefreshLeakHunterUI();
 
     RedrawWindow(g.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
@@ -1825,7 +1936,7 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
 
     bool isSettingsChk = (id >= IDC_CHK_CLOSE_TRAY && id <= IDC_CHK_CONFIRM_CLEAN) ||
                          id == IDC_CHK_AUTO_ENABLE || id == IDC_CHK_PHYS_THRESH || id == IDC_CHK_VIRT_THRESH ||
-                         (id >= IDC_CHK_FAST_1S && id <= IDC_CHK_FORCE_RING0_WS);
+                         (id >= IDC_CHK_FAST_1S && id <= IDC_CHK_FORCE_RING0_WS) || id == IDC_CHK_LEAK_WATCHDOG;
 
     if ((id >= IDC_CHK_REG_BASE && id <= IDC_CHK_EMPTY_ALL) || id == IDC_CHK_AUTOCLEAN ||
         id == IDC_CHK_PERF_KERNEL || id == IDC_CHK_LOG_AUTOSCR || isSettingsChk) {
@@ -1857,8 +1968,9 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
         else if (id == IDC_CHK_FAST_1S)         { checked = g.cfg.fast_1s_mode;          leftText = L"Fast Sub-Second Mode (Run Registry/VolFlush/Modified/Combine in background; uncheck for Deep Parallel)"; }
         else if (id == IDC_CHK_AUTH_STARTUP)    { checked = g.cfg.absolute_authority_on; leftText = L"Auto-activate Absolute Authority (SYSTEM + TrustedInstaller)"; }
         else if (id == IDC_CHK_SKIP_FULLSCR)    { checked = g.cfg.skip_fullscreen_game;  leftText = L"Skip Auto-Clean when a fullscreen game or D3D app is active"; }
-        else if (id == IDC_CHK_GLOBAL_HOTKEY)   { checked = g.cfg.global_hotkey_enabled; leftText = L"Enable Global Hotkey (Ctrl + F1 for instant Quick Clean RAM)"; }
-        else if (id == IDC_CHK_FORCE_RING0_WS)  { checked = g.cfg.force_ring0_ws;        leftText = L"Force Global Ring-0 EmptyWorkingSets (Overrides Exclusions — Leave OFF to Strictly Protect Excluded Apps)"; }
+        else if (id == IDC_CHK_GLOBAL_HOTKEY)   { checked = g.cfg.global_hotkey_enabled; leftText = L"Global Hotkey (" + FormatHotkeyLabel(g.cfg.global_hotkey_mods, g.cfg.global_hotkey_vk) + L"):"; }
+        else if (id == IDC_CHK_FORCE_RING0_WS)  { checked = g.cfg.force_ring0_ws;        leftText = L"Deep Ring-0 EmptyWorkingSets + Re-Warm Shield (Protects Excluded Apps)"; }
+        else if (id == IDC_CHK_LEAK_WATCHDOG)   { checked = g.cfg.leak_watchdog_enabled; leftText = L"Auto-Watchdog (Alert >" + std::to_wstring(g.cfg.leak_handle_threshold) + L" Handles)"; }
 
         DrawCheckmark(mem, 2, (h - 15) / 2, 15, checked);
         SetBkMode(mem, TRANSPARENT);
@@ -2878,7 +2990,7 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v9.0.0", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v9.1.0", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = (rc.right < 1180) ? RECT{ 232, 13, 386, 39 } : RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -3446,7 +3558,7 @@ void LayoutControls(HWND hwnd) {
     place(g.btnQuickClean, w - 228, 10, 214, 34);
 
     int tabX = 14;
-    int tabWidths[NUM_TABS] = { 182, 156, 108, 208, 204, 84, 142 };
+    int tabWidths[NUM_TABS] = { 174, 148, 102, 190, 186, 80, 134, 136 };
     int totalTabW = 0;
     for (int i = 0; i < NUM_TABS; ++i) totalTabW += tabWidths[i];
     int availTabW = std::max(400, w - 28 - (NUM_TABS - 1) * 6);
@@ -3571,8 +3683,12 @@ void LayoutControls(HWND hwnd) {
     place(g.chkFast1s,       c1x, midY + 34, c1w, 22);
     place(g.chkAuthStartup,  c1x, midY + 58, c1w, 22);
     place(g.chkSkipFullscr,  c1x, midY + 82, c1w, 22);
-    place(g.chkGlobalHotkey, c1x, midY + 106, c1w, 22);
-    place(g.chkForceRing0Ws, c1x, midY + 130, c1w, 22);
+    int hkChkW = std::max(140, std::min(210, c1w - 255));
+    place(g.chkGlobalHotkey, c1x,                midY + 106, hkChkW, 22);
+    place(g.comboHotkeyMod,  c1x + hkChkW + 6,   midY + 105, 96, 160);
+    place(g.comboHotkeyKey,  c1x + hkChkW + 108, midY + 105, 68, 200);
+    place(g.btnApplyHotkey,  c1x + hkChkW + 182, midY + 104, 72, 24);
+    place(g.chkForceRing0Ws, c1x, midY + 132, c1w, 22);
 
     int btnY4 = std::max(midY + 108, bot - 46);
     place(g.btnOpenRoot,     c2x,       btnY4, 155, 32);
@@ -3587,6 +3703,16 @@ void LayoutControls(HWND hwnd) {
     place(g.btnLogClear,    w - 154, 156, 140, 28);
     place(g.editLogs,       14,      194, w - 28, h - 224);
 
+    // Tab 7: Kernel Pool & Handle Leak Hunter
+    place(g.btnLeakScan,      14,  156, 128, 28);
+    place(g.btnLeakReset,     148, 156, 122, 28);
+    place(g.btnLeakRestart,   276, 156, 168, 28);
+    place(g.btnLeakTrimCache, 450, 156, 140, 28);
+    place(g.chkLeakWatchdog,  598, 159, std::max(180, w - 612), 22);
+    int leakSplit = (w - 36) / 2;
+    place(g.listLeakProcs,    14,                 194, leakSplit,               h - 224);
+    place(g.listLeakPools,    14 + leakSplit + 8, 194, w - 28 - leakSplit - 8,  h - 224);
+
     if (hdwp) EndDeferWindowPos(hdwp);
     if (std::abs(w - g.last_layout_w) >= 2) {
         g.last_layout_w = w;
@@ -3597,6 +3723,11 @@ void LayoutControls(HWND hwnd) {
         if (!procW.empty() && !HasSavedProcColWidths()) AutoSizeListViewColumns(g.listProcs, procW.data(), static_cast<int>(procW.size()), w - 28);
         AutoSizeListViewColumns(g.listMonitored, kMonW,  8, w - 28);
         AutoSizeListViewColumns(g.listExcluded,  kExclW, 5, w - 28);
+        static const int kLeakPW[8] = { 22, 9, 11, 10, 11, 12, 12, 13 };
+        static const int kLeakKW[5] = { 13, 18, 18, 14, 37 };
+        int lkHalf = (w - 36) / 2;
+        if (g.listLeakProcs) AutoSizeListViewColumns(g.listLeakProcs, kLeakPW, 8, lkHalf);
+        if (g.listLeakPools) AutoSizeListViewColumns(g.listLeakPools, kLeakKW, 5, w - 28 - lkHalf - 8);
     }
     InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -3641,7 +3772,7 @@ void CreateUI(HWND hwnd) {
 
     const wchar_t* tabNames[NUM_TABS] = {
         L"Memory Regions + Cleaner", L"Process Memory (0)", L"Performance",
-        L"Monitored Auto-Clean (0)", L"Process(es) Excluded (0)", L"Settings", L"TRACE Log Console"
+        L"Monitored Auto-Clean (0)", L"Process(es) Excluded (0)", L"Settings", L"TRACE Log Console", L"Leak Hunter"
     };
     for (int i = 0; i < NUM_TABS; ++i) g.btnTabs[i] = mkBtn(tabNames[i], IDC_TAB_BASE + i);
 
@@ -3798,6 +3929,38 @@ void CreateUI(HWND hwnd) {
     g.chkAuthStartup  = mkBtn(L"", IDC_CHK_AUTH_STARTUP,  false);
     g.chkSkipFullscr  = mkBtn(L"", IDC_CHK_SKIP_FULLSCR,  false);
     g.chkGlobalHotkey = mkBtn(L"", IDC_CHK_GLOBAL_HOTKEY, false);
+    g.comboHotkeyMod  = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 96, 160, hwnd, reinterpret_cast<HMENU>(IDC_COMBO_HOTKEY_MOD), nullptr, nullptr);
+    const wchar_t* hkMods[] = { L"Ctrl", L"Alt", L"Shift", L"Ctrl+Alt", L"Ctrl+Shift", L"Alt+Shift", L"Win+Alt" };
+    for (const auto* s : hkMods) SendMessageW(g.comboHotkeyMod, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+    int modIdx = 0;
+    if (g.cfg.global_hotkey_mods == MOD_ALT) modIdx = 1;
+    else if (g.cfg.global_hotkey_mods == MOD_SHIFT) modIdx = 2;
+    else if (g.cfg.global_hotkey_mods == (MOD_CONTROL | MOD_ALT)) modIdx = 3;
+    else if (g.cfg.global_hotkey_mods == (MOD_CONTROL | MOD_SHIFT)) modIdx = 4;
+    else if (g.cfg.global_hotkey_mods == (MOD_ALT | MOD_SHIFT)) modIdx = 5;
+    else if (g.cfg.global_hotkey_mods == (MOD_WIN | MOD_ALT)) modIdx = 6;
+    SendMessageW(g.comboHotkeyMod, CB_SETCURSEL, modIdx, 0);
+
+    g.comboHotkeyKey  = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 68, 200, hwnd, reinterpret_cast<HMENU>(IDC_COMBO_HOTKEY_KEY), nullptr, nullptr);
+    int keyIdx = 0, curIdx = 0;
+    for (int f = 1; f <= 12; ++f, ++curIdx) {
+        std::wstring lbl = L"F" + std::to_wstring(f);
+        SendMessageW(g.comboHotkeyKey, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
+        if (g.cfg.global_hotkey_vk == static_cast<uint32_t>(VK_F1 + f - 1)) keyIdx = curIdx;
+    }
+    for (wchar_t ch = L'A'; ch <= L'Z'; ++ch, ++curIdx) {
+        std::wstring lbl(1, ch);
+        SendMessageW(g.comboHotkeyKey, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
+        if (g.cfg.global_hotkey_vk == static_cast<uint32_t>(ch)) keyIdx = curIdx;
+    }
+    for (wchar_t ch = L'0'; ch <= L'9'; ++ch, ++curIdx) {
+        std::wstring lbl(1, ch);
+        SendMessageW(g.comboHotkeyKey, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
+        if (g.cfg.global_hotkey_vk == static_cast<uint32_t>(ch)) keyIdx = curIdx;
+    }
+    SendMessageW(g.comboHotkeyKey, CB_SETCURSEL, keyIdx, 0);
+    setFont(g.comboHotkeyMod, g.hFontSmall); setFont(g.comboHotkeyKey, g.hFontSmall);
+    g.btnApplyHotkey  = mkBtn(L"Apply", IDC_BTN_APPLY_HOTKEY, false);
     g.chkForceRing0Ws = mkBtn(L"", IDC_CHK_FORCE_RING0_WS, false);
     g.btnOpenRoot     = mkBtn(L"Open Root Folder",  IDC_BTN_OPEN_ROOT,     false);
     g.btnSaveSettings = mkBtn(L"Save All Settings", IDC_BTN_SAVE_SETTINGS, false);
@@ -3827,10 +3990,40 @@ void CreateUI(HWND hwnd) {
     SetWindowTheme(g.editLogs, L"DarkMode_Explorer", nullptr);
     setFont(g.editLogs, g.hFontMono);
 
+    // Tab 7: Kernel Pool & Handle Leak Hunter
+    g.btnLeakScan      = mkBtn(L"Scan Leaks Now",    IDC_BTN_LEAK_SCAN,      false);
+    g.btnLeakReset     = mkBtn(L"Reset Baseline",    IDC_BTN_LEAK_RESET,     false);
+    g.btnLeakRestart   = mkBtn(L"Restart Selected",  IDC_BTN_LEAK_RESTART,   false);
+    g.btnLeakTrimCache = mkBtn(L"Trim System Cache", IDC_BTN_LEAK_TRIMCACHE, false);
+    g.chkLeakWatchdog  = mkBtn(L"",                  IDC_CHK_LEAK_WATCHDOG,  false);
+
+    g.listLeakProcs = CreateWindowExW(0, WC_LISTVIEWW, L"",
+        WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        0, 0, 400, 300, hwnd, reinterpret_cast<HMENU>(IDC_LIST_LEAK_PROCS), nullptr, nullptr);
+    styleLV(g.listLeakProcs, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    const wchar_t* leakPCols[] = { L"Process", L"PID", L"Handles", L"Delta", L"Rate/min", L"NonPaged", L"Paged", L"Risk" };
+    for (int i = 0; i < 8; ++i) {
+        LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH; c.cx = (i == 0 ? 150 : 75);
+        c.pszText = const_cast<LPWSTR>(leakPCols[i]);
+        ListView_InsertColumn(g.listLeakProcs, i, &c);
+    }
+
+    g.listLeakPools = CreateWindowExW(0, WC_LISTVIEWW, L"",
+        WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        0, 0, 400, 300, hwnd, reinterpret_cast<HMENU>(IDC_LIST_LEAK_POOLS), nullptr, nullptr);
+    styleLV(g.listLeakPools, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    const wchar_t* leakKCols[] = { L"Pool Tag", L"NonPaged", L"Paged", L"Allocs", L"Subsystem / Driver Hint" };
+    for (int i = 0; i < 5; ++i) {
+        LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH; c.cx = (i == 4 ? 220 : 85);
+        c.pszText = const_cast<LPWSTR>(leakKCols[i]);
+        ListView_InsertColumn(g.listLeakPools, i, &c);
+    }
+
     UpdateCleanButtonLabels();
     SwitchTab(0);
 }
 
+struct StartupWarmupPayload { HardwareTelemetry hw; std::vector<ProcessItem> procs; };
 static UINT g_wmTaskbarCreated = 0;
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -3841,7 +4034,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     switch (msg) {
-    case WM_CREATE:
+    case WM_CREATE: {
         g.hwnd = hwnd;
         g.auth_anim_pos = static_cast<float>(g.auth.permission_stage) * 0.5f;
         g.hwndIpPopup = CreateWindowExW(
@@ -3852,19 +4045,43 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g.mon_anim_pos  = g.cfg.monitored_clean_enabled ? 1.0f : 0.0f;
         CreateUI(hwnd);
         LayoutControls(hwnd);
+        uint64_t tCreate0 = GetTickCount64();
         g.stats = QueryMemoryStats();
-        g.hw    = QueryHardwareTelemetry();
-        g.processes = EnumerateProcessesHierarchical();
-        SortProcessesByColumn();
         UpdateTabLabels();
-        RebuildVisibleProcRows();
         g.perf_last_sample_ms = GetTickCount64(); g.hist_cpu.push_back(g.stats.cpu_pct);
         g.hist_kern.push_back(g.stats.cpu_kernel_pct);
         g.hist_phys.push_back(g.stats.phys_pct);
-        g.hist_disk.push_back(g.hw.disk_active_pct);
-        g.hist_net.push_back(g.hw.net_util_pct);
-        g.hist_gpu.push_back(g.hw.gpu_vram_pct);
+        g.hist_disk.push_back(0.0);
+        g.hist_net.push_back(0.0);
+        g.hist_gpu.push_back(0.0);
         g.hist_page.push_back(g.stats.page_pct);
+
+        // v9.1.0 FIX (#20): Offload slow GPU_PDH init (1.3-3.4s) & initial 400-process scan (0.7-3.5s)
+        // to an async background thread so the GUI window appears in < 250 ms!
+        HANDLE hWarm = CreateThread(nullptr, 0, [](LPVOID pHwnd) -> DWORD {
+            HWND target = static_cast<HWND>(pHwnd);
+            try {
+                uint64_t tW0 = GetTickCount64();
+                ScopedThreadAuthority auth;
+                auto* payload = new StartupWarmupPayload{};
+                payload->hw    = QueryHardwareTelemetry();
+                payload->procs = EnumerateProcessesHierarchical();
+                uint64_t msW = GetTickCount64() - tW0;
+                LogEvent(LogLevel::INFO, L"STARTUP", L"Async telemetry warmup completed in " + std::to_wstring(msW) +
+                         L" ms (" + std::to_wstring(payload->procs.size()) + L" procs).");
+                if (!g_shutting_down.load(std::memory_order_relaxed) && target && IsWindow(target)) {
+                    if (!PostMessageW(target, WM_STARTUP_DATA_READY, 0, reinterpret_cast<LPARAM>(payload))) {
+                        delete payload;
+                    }
+                } else {
+                    delete payload;
+                }
+            } catch (...) {}
+            return 0;
+        }, hwnd, 0, nullptr);
+        if (hWarm) CloseHandle(hWarm);
+        uint64_t initMs = GetTickCount64() - tCreate0;
+        LogEvent(LogLevel::INFO, L"STARTUP", L"Cold GUI WM_CREATE ready in " + std::to_wstring(initMs) + L" ms (async warmup dispatched).");
         g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         if (g_wmTaskbarCreated) {
             ChangeWindowMessageFilterEx(hwnd, g_wmTaskbarCreated, MSGFLT_ALLOW, nullptr);
@@ -3877,9 +4094,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         ApplyRefreshTimer(hwnd);
         SetTimer(hwnd, TIMER_ANIM, 16, nullptr);
         return 0;
+    }
+
+    case WM_STARTUP_DATA_READY: {
+        auto* payload = reinterpret_cast<StartupWarmupPayload*>(lParam);
+        if (payload) {
+            g.hw = std::move(payload->hw);
+            g.processes = std::move(payload->procs);
+            delete payload;
+            SortProcessesByColumn();
+            UpdateTabLabels();
+            RebuildVisibleProcRows();
+            if (g.active_tab == 1) PopulateProcessList();
+            else if (g.active_tab == 3) { PopulateMonitoredProcessDropdown(); PopulateMonitoredList(); }
+            else if (g.active_tab == 4) PopulateExcludedList();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
 
     case WM_HOTKEY:
-        if (wParam == HOTKEY_QUICK_CLEAN) StartAsyncClean(g.cfg.mask, L"Global Hotkey (Ctrl+F1)", false);
+        if (wParam == HOTKEY_QUICK_CLEAN)
+            StartAsyncClean(g.cfg.mask, L"Global Hotkey (" + FormatHotkeyLabel(g.cfg.global_hotkey_mods, g.cfg.global_hotkey_vk) + L")", false);
         return 0;
 
     case WM_DRAWITEM:
@@ -4169,16 +4405,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CLEAN_COMPLETE: {
         bool waitingBg = (wParam != 0) && g.bg_drain_active;
-        // v9.0.0 FIX: Always re-enable clean buttons as soon as foreground finishes (~1-2s).
-        // If BG_DRAIN is active, keep region progress bars updating live in-place without locking the user out!
-        EnableWindow(g.btnQuickClean, TRUE); EnableWindow(g.btnRunClean, TRUE);
-        if (g.btnPurgeP0) EnableWindow(g.btnPurgeP0, TRUE);
-        if (g.btnPurgeSbAll) EnableWindow(g.btnPurgeSbAll, TRUE);
-        UpdateCleanButtonLabels();
+        // v9.1.0 FIX (#15): Keep Quick Clean / Clean Memory buttons DISABLED while BG_DRAIN is still
+        // actively draining Modified Pages / Registry / Volumes / Combine Lists — only re-enable on WM_BG_DRAIN_DONE!
         if (!waitingBg) {
+            EnableWindow(g.btnQuickClean, TRUE); EnableWindow(g.btnRunClean, TRUE);
+            if (g.btnPurgeP0) EnableWindow(g.btnPurgeP0, TRUE);
+            if (g.btnPurgeSbAll) EnableWindow(g.btnPurgeSbAll, TRUE);
+            UpdateCleanButtonLabels();
             g.clean_ui_active = false;
             g.bg_drain_active = false;
             KillTimer(hwnd, TIMER_CLEAN_COUNTDOWN);
+        } else {
+            EnableWindow(g.btnQuickClean, FALSE); EnableWindow(g.btnRunClean, FALSE);
+            if (g.btnPurgeP0) EnableWindow(g.btnPurgeP0, FALSE);
+            if (g.btnPurgeSbAll) EnableWindow(g.btnPurgeSbAll, FALSE);
+            SetWindowTextW(g.btnQuickClean, L"Draining Modified Pages...");
+            SetWindowTextW(g.btnRunClean,   L"Draining Background Regions...");
+            InvalidateRect(g.btnQuickClean, nullptr, FALSE);
+            InvalidateRect(g.btnRunClean,   nullptr, FALSE);
         }
         std::wstring text; CleanReport repCopy{}; bool hasRep = false;
         AcquireSRWLockShared(&g.report_lock);
@@ -4190,7 +4434,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v9.0.0", msgB);
+                UpdateTrayIcon(L"System Memory Manager v9.1.0", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -4653,7 +4897,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             POINT pt{}; GetCursorPos(&pt);
             HMENU hMenu = CreatePopupMenu();
             AppendMenuW(hMenu, MF_STRING, IDM_TRAY_SHOW,  IsWindowVisible(hwnd) ? L"Hide to System Tray" : L"Show System Memory Manager");
-            AppendMenuW(hMenu, MF_STRING, IDM_TRAY_CLEAN, L"Quick Clean RAM (Ctrl+F1)");
+            std::wstring hkMenu = L"Quick Clean RAM (" + FormatHotkeyLabel(g.cfg.global_hotkey_mods, g.cfg.global_hotkey_vk) + L")"; AppendMenuW(hMenu, MF_STRING, IDM_TRAY_CLEAN, hkMenu.c_str());
             AppendMenuW(hMenu, MF_STRING, IDM_TRAY_AUTH,  g.auth.absolute_mode_active ? L"Deactivate Absolute Authority" : L"Activate Absolute Authority (TrustedInstaller)");
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(hMenu, MF_STRING, IDM_TRAY_EXIT,  L"Exit Completely");
@@ -4716,7 +4960,57 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         else if (id == IDC_CHK_AUTH_STARTUP)  toggleCfg(g.cfg.absolute_authority_on, g.chkAuthStartup);
         else if (id == IDC_CHK_SKIP_FULLSCR)  toggleCfg(g.cfg.skip_fullscreen_game, g.chkSkipFullscr);
         else if (id == IDC_CHK_GLOBAL_HOTKEY) { toggleCfg(g.cfg.global_hotkey_enabled, g.chkGlobalHotkey); SyncGlobalHotkey(hwnd); }
+        else if (id == IDC_BTN_APPLY_HOTKEY) {
+            static const uint32_t kModVals[] = { MOD_CONTROL, MOD_ALT, MOD_SHIFT, MOD_CONTROL | MOD_ALT, MOD_CONTROL | MOD_SHIFT, MOD_ALT | MOD_SHIFT, MOD_WIN | MOD_ALT };
+            int mSel = static_cast<int>(SendMessageW(g.comboHotkeyMod, CB_GETCURSEL, 0, 0));
+            int kSel = static_cast<int>(SendMessageW(g.comboHotkeyKey, CB_GETCURSEL, 0, 0));
+            uint32_t newMod = (mSel >= 0 && mSel < 7) ? kModVals[mSel] : MOD_CONTROL;
+            uint32_t newVk  = VK_F1;
+            if (kSel >= 0 && kSel < 12) newVk = static_cast<uint32_t>(VK_F1 + kSel);
+            else if (kSel >= 12 && kSel < 38) newVk = static_cast<uint32_t>('A' + (kSel - 12));
+            else if (kSel >= 38 && kSel < 48) newVk = static_cast<uint32_t>('0' + (kSel - 38));
+            uint32_t prevMod = g.cfg.global_hotkey_mods, prevVk = g.cfg.global_hotkey_vk;
+            g.cfg.global_hotkey_mods = newMod;
+            g.cfg.global_hotkey_vk   = newVk;
+            if (SyncGlobalHotkey(hwnd)) {
+                SaveAppConfig(g.cfg);
+                InvalidateRect(g.chkGlobalHotkey, nullptr, FALSE);
+                SetStatusToast(L"Global Hotkey updated to " + FormatHotkeyLabel(newMod, newVk) + L" (saved).");
+            } else {
+                g.cfg.global_hotkey_mods = prevMod;
+                g.cfg.global_hotkey_vk   = prevVk;
+                SyncGlobalHotkey(hwnd);
+                SetStatusToast(L"Hotkey " + FormatHotkeyLabel(newMod, newVk) + L" is already in use by another app!");
+            }
+        }
         else if (id == IDC_CHK_FORCE_RING0_WS) toggleCfg(g.cfg.force_ring0_ws, g.chkForceRing0Ws);
+        else if (id == IDC_BTN_LEAK_SCAN) { RefreshLeakHunterUI(); SetStatusToast(L"Leak Hunter scanned " + std::to_wstring(g.leak_snap.top_handle_procs.size()) + L" procs & " + std::to_wstring(g.leak_snap.top_pool_tags.size()) + L" Ring-0 pool tags."); }
+        else if (id == IDC_BTN_LEAK_RESET) { ResetLeakHunterBaseline(); RefreshLeakHunterUI(); SetStatusToast(L"Leak Hunter handle baseline reset."); }
+        else if (id == IDC_BTN_LEAK_TRIMCACHE) {
+            bool okT = TrimSystemFileCacheOnly();
+            RefreshLeakHunterUI();
+            SetStatusToast(okT ? L"System File Cache trimmed cleanly." : L"System File Cache trim requires Administrator/TI privileges.");
+        }
+        else if (id == IDC_CHK_LEAK_WATCHDOG) { toggleCfg(g.cfg.leak_watchdog_enabled, g.chkLeakWatchdog); }
+        else if (id == IDC_BTN_LEAK_RESTART) {
+            int sel = ListView_GetNextItem(g.listLeakProcs, -1, LVNI_SELECTED);
+            if (sel >= 0 && static_cast<size_t>(sel) < g.leak_snap.top_handle_procs.size()) {
+                const auto& le = g.leak_snap.top_handle_procs[static_cast<size_t>(sel)];
+                if (le.is_protected) {
+                    SetStatusToast(L"Blocked: " + le.name + L" is a critical protected OS process.");
+                } else if (le.exe_path.empty()) {
+                    SetStatusToast(L"Cannot restart " + le.name + L": executable path unavailable.");
+                } else {
+                    DWORD newPid = 0;
+                    bool okR = RestartProcessByPid(le.pid, le.exe_path, L"", g.cfg.restart_inherit_privs, &newPid);
+                    SetStatusToast(okR ? (L"Restarted leaking process " + le.name + L" (New PID " + std::to_wstring(newPid) + L").")
+                                       : (L"Failed to restart " + le.name + L"."));
+                    RefreshLeakHunterUI();
+                }
+            } else {
+                SetStatusToast(L"Select a leaking process in the left table first.");
+            }
+        }
         else if (id >= IDC_CHK_REG_BASE && id < IDC_CHK_REG_BASE + 10) { ActiveRegionMask() ^= kRegions[id - IDC_CHK_REG_BASE].mask; repaintRegions(); }
         else if (id == IDC_CHK_EMPTY_ALL)     { uint32_t& m = ActiveRegionMask(); m = (m == REDUCT_MASK_ALL) ? 0 : REDUCT_MASK_ALL; repaintRegions(); }
         else if (id == IDC_BTN_PRESET_ALL)    { ActiveRegionMask() = REDUCT_MASK_ALL;      repaintRegions(); }
@@ -4828,7 +5122,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             uint32_t cd = static_cast<uint32_t>(std::max(5, _wtoi(cBuf)));
             auto selIdx = GetSelectedMonitoredIndices();
             if (selIdx.size() > 1) {
-                // v9.0.0 FIX: Bulk update Threshold & Cooldown for ALL checked/selected monitored processes!
+                // v9.1.0 FIX: Bulk update Threshold & Cooldown for ALL checked/selected monitored processes!
                 for (int idx : selIdx) {
                     if (idx >= 0 && static_cast<size_t>(idx) < g.cfg.monitored.size()) {
                         g.cfg.monitored[idx].threshold_mb = mb;
@@ -4925,7 +5219,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v9.0.0", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v9.1.0", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -5055,7 +5349,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v9.0.0 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v9.1.0 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr

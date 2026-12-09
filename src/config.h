@@ -40,11 +40,15 @@ struct AppConfig {
 
     bool     fast_1s_mode             = true;
     bool     skip_fullscreen_game     = false;
-    bool     global_hotkey_enabled    = true; // Ctrl+F1
+    bool     global_hotkey_enabled    = true;  // Default Ctrl+F1 (user-modifiable in Settings)
+    uint32_t global_hotkey_mods       = MOD_CONTROL;
+    uint32_t global_hotkey_vk         = VK_F1;
     bool     absolute_authority_on    = false;
     int      permission_stage         = 1;     // 0=Standard User, 1=Administrator, 2=TI
     bool     restart_inherit_privs    = false; // IP toggle (default OFF = safe Standard User restart)
     bool     force_ring0_ws           = false;
+    bool     leak_watchdog_enabled    = false;
+    uint32_t leak_handle_threshold    = 10000;
 
     int      log_level                = 0; // 0=TRACE, 1=INFO, 2=WARN
     int      refresh_interval_ms      = 1000;

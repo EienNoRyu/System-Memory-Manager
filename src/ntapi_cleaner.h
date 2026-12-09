@@ -192,6 +192,41 @@ bool IsFullscreenAppActive();
 std::wstring CurrentTimestampStr();
 std::vector<ProcessItem> EnumerateProcessesHierarchical();
 
+// Built-in Kernel Pool & Handle Leak Hunter (v9.1.0)
+struct PoolTagEntry {
+    std::wstring tag;
+    uint64_t     paged_bytes     = 0;
+    uint64_t     nonpaged_bytes  = 0;
+    uint64_t     paged_allocs    = 0;
+    uint64_t     nonpaged_allocs = 0;
+    std::wstring subsystem_hint;
+};
+
+struct HandleLeakEntry {
+    DWORD        pid            = 0;
+    std::wstring name;
+    std::wstring exe_path;
+    uint32_t     handle_count   = 0;
+    int32_t      handle_delta   = 0;
+    double       handles_per_min = 0.0;
+    uint64_t     nonpaged_pool  = 0;
+    uint64_t     paged_pool     = 0;
+    uint64_t     private_bytes  = 0;
+    bool         is_protected   = false;
+};
+
+struct KernelLeakSnapshot {
+    uint64_t total_handles         = 0;
+    uint64_t kernel_paged_bytes    = 0;
+    uint64_t kernel_nonpaged_bytes = 0;
+    std::vector<HandleLeakEntry> top_handle_procs;
+    std::vector<PoolTagEntry>    top_pool_tags;
+};
+
+KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs = 60, size_t max_tags = 60);
+void ResetLeakHunterBaseline();
+bool TrimSystemFileCacheOnly();
+
 // Centralized TRACE Logging & Utilities
 void SetActiveLogLevel(LogLevel lvl);
 LogLevel GetActiveLogLevel();
