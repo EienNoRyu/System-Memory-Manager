@@ -266,6 +266,8 @@ struct AppState {
     bool  mon_all_checked      = true;
     float auth_anim_pos        = 0.0f;
     RECT  rcAuthCard{};
+    float mon_anim_pos         = 1.0f;
+    RECT  rcMonSliderCard{};
     RECT  rcAuthPill{};
     RECT  rcPerfSidebar[6]     = {};
     std::vector<RECT> rcAdapterPills;
@@ -591,7 +593,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v8.4 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v8.5 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -975,6 +977,7 @@ void SortProcessesByColumn() {
         case 36: return cmpNum(a.ws_trend_mb_min, b.ws_trend_mb_min);
         case 37: return cmpW(IsProcessInExcluded(a) ? L"Excluded" : (IsProcessInMonitored(a) ? L"Monitored" : L"Running"),
                              IsProcessInExcluded(b) ? L"Excluded" : (IsProcessInMonitored(b) ? L"Monitored" : L"Running"));
+        case 38: return cmpNum(a.pagefile_owned, b.pagefile_owned);
         default: return cmpNum(a.working_set, b.working_set);
         }
     };
@@ -1817,6 +1820,50 @@ void DrawAuthoritySliderCard(HDC hdc, RECT client) {
     SelectObject(hdc, of);
 }
 
+void DrawMonitoredSliderCard(HDC hdc, RECT rCard) {
+    int panelW = 342, panelH = 52;
+    int leftEdge = std::max(static_cast<int>(rCard.left + 856), static_cast<int>(rCard.right - panelW - 14));
+    if (leftEdge + panelW > rCard.right - 10) panelW = std::max(240, static_cast<int>(rCard.right - 10 - leftEdge));
+    int topEdge = rCard.top + 30;
+    g.rcMonSliderCard = RECT{ leftEdge, topEdge, leftEdge + panelW, topEdge + panelH };
+
+    bool on = g.cfg.monitored_clean_enabled;
+    DrawRoundBox(hdc, g.rcMonSliderCard, on ? RGB(12, 42, 30) : COL_CARD, on ? COL_GREEN : COL_BORDER, 8, on ? 2 : 1);
+
+    // Custom vector icon badge on the left
+    int icoSz = 22;
+    int icoX  = g.rcMonSliderCard.left + 10;
+    int icoY  = g.rcMonSliderCard.top + (panelH - icoSz) / 2;
+    DrawMonitoredBadgeIcon(hdc, icoX, icoY, icoSz);
+
+    // Animated toggle switch track + knob on the right
+    int sw = 50, sh = 24;
+    int sx = g.rcMonSliderCard.right - sw - 12;
+    int sy = g.rcMonSliderCard.top + (panelH - sh) / 2;
+    DrawRoundBox(hdc, RECT{ sx, sy, sx + sw, sy + sh }, on ? COL_GREEN : COL_BTN_HOV, on ? COL_GREEN_LT : COL_MUTED, sh, 1);
+
+    int knobD = sh - 6;
+    int kx = sx + 3 + static_cast<int>(std::round((sw - knobD - 6) * g.mon_anim_pos));
+    int ky = sy + 3;
+    HBRUSH hKnob = CreateSolidBrush(on ? RGB(255, 255, 255) : RGB(205, 214, 226));
+    HPEN   hKnPn = CreatePen(PS_SOLID, 1, on ? RGB(255, 255, 255) : RGB(205, 214, 226));
+    HGDIOBJ ob = SelectObject(hdc, hKnob); HGDIOBJ op = SelectObject(hdc, hKnPn);
+    Ellipse(hdc, kx, ky, kx + knobD, ky + knobD);
+    SelectObject(hdc, ob); SelectObject(hdc, op);
+    DeleteObject(hKnob); DeleteObject(hKnPn);
+
+    SetBkMode(hdc, TRANSPARENT);
+    HGDIOBJ of = SelectObject(hdc, g.hFontBold);
+    SetTextColor(hdc, on ? COL_GREEN_LT : COL_TEXT);
+    RECT rTop{ icoX + icoSz + 10, g.rcMonSliderCard.top + 8, sx - 8, g.rcMonSliderCard.top + 26 };
+    DrawTextW(hdc, on ? L"MONITORED RAM CLEAN: ON" : L"MONITORED RAM CLEAN: OFF", -1, &rTop, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(hdc, g.hFontSmall);
+    SetTextColor(hdc, on ? COL_TEAL : COL_MUTED);
+    RECT rSub{ icoX + icoSz + 10, g.rcMonSliderCard.top + 26, sx - 8, g.rcMonSliderCard.bottom - 6 };
+    DrawTextW(hdc, on ? L"Auto-cleaning active for enabled rules" : L"Slide to enable automatic RAM cleaning", -1, &rSub, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(hdc, of);
+}
+
 void DrawTopMetricCard(HDC hdc, RECT rc, const std::wstring& leftTitle, COLORREF leftCol,
                        const std::wstring& rightTitle, COLORREF rightCol, double pct, COLORREF barCol) {
     DrawRoundBox(hdc, rc, COL_PANEL, COL_BORDER, 8, 1);
@@ -2448,7 +2495,7 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v8.4", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v8.5", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -2516,6 +2563,7 @@ void PaintWindow(HWND hwnd) {
         DrawTextW(mem, L"Threshold (MB):", -1, &l2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         DrawTextW(mem, L"Cooldown (s):", -1, &l3, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(mem, of);
+        DrawMonitoredSliderCard(mem, rCard);
     } else if (g.active_tab == 4) {
         of = SelectObject(mem, g.hFontBold); SetTextColor(mem, COL_ORANGE);
         RECT rH{ 16, 156, rc.right - 16, 178 };
@@ -2546,7 +2594,7 @@ void PaintWindow(HWND hwnd) {
 }
 
 struct ProcColDef { const wchar_t* title; int weight; bool rightAlign; };
-constexpr int NUM_PROC_COLS = 38;
+constexpr int NUM_PROC_COLS = 39;
 static const ProcColDef kProcCols[NUM_PROC_COLS] = {
     // System Informer Default Visible Columns (0..7)
     { L"Name",                22, false }, // 0 (always ON)
@@ -2587,7 +2635,8 @@ static const ProcColDef kProcCols[NUM_PROC_COLS] = {
     { L"GPU %",                7, true  }, // 34
     { L"GPU VRAM",             9, true  }, // 35
     { L"Leak Trend (MB/m)",   11, true  }, // 36
-    { L"Status",               9, false }  // 37
+    { L"Status",               9, false }, // 37
+    { L"Pagefile Owned",      14, true  }  // 38
 };
 
 void AutoSizeListViewColumns(HWND lv, const int* weights, int count, int totalW);
@@ -3352,6 +3401,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CREATE:
         g.hwnd = hwnd;
         g.auth_anim_pos = g.auth.absolute_mode_active ? 1.0f : 0.0f;
+        g.mon_anim_pos  = g.cfg.monitored_clean_enabled ? 1.0f : 0.0f;
         CreateUI(hwnd);
         LayoutControls(hwnd);
         g.stats = QueryMemoryStats();
@@ -3387,6 +3437,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_LBUTTONDOWN: {
         POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
         if (PtInRect(&g.rcAuthCard, pt)) { ToggleAbsoluteAuthority(); return 0; }
+        if (g.active_tab == 3 && PtInRect(&g.rcMonSliderCard, pt)) {
+            g.cfg.monitored_clean_enabled = !g.cfg.monitored_clean_enabled;
+            SaveAppConfig(g.cfg);
+            LogEvent(LogLevel::INFO, L"MON_CLEAN",
+                     std::wstring(L"Monitored Process RAM Cleaning -> ") + (g.cfg.monitored_clean_enabled ? L"ENABLED" : L"DISABLED"));
+            SetStatusToast(g.cfg.monitored_clean_enabled
+                ? L"Monitored Process RAM Cleaning ENABLED."
+                : L"Monitored Process RAM Cleaning DISABLED.");
+            InvalidateRect(hwnd, &g.rcMonSliderCard, FALSE);
+            return 0;
+        }
         if (g.active_tab == 2) {
             for (int i = 0; i < 6; ++i) {
                 if (PtInRect(&g.rcPerfSidebar[i], pt)) {
@@ -3431,6 +3492,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_SETCURSOR: {
         POINT pt{}; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
         if (PtInRect(&g.rcAuthCard, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
+        if (g.active_tab == 3 && PtInRect(&g.rcMonSliderCard, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
         if (g.active_tab == 2) {
             for (int i = 0; i < 6; ++i) if (PtInRect(&g.rcPerfSidebar[i], pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
             for (const auto& r : g.rcAdapterPills) if (PtInRect(&r, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
@@ -3463,6 +3525,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (std::fabs(g.auth_anim_pos - target) <= 0.02f) g.auth_anim_pos = target;
                 InvalidateRect(hwnd, &g.rcAuthCard, FALSE);
             }
+            float monTarget = g.cfg.monitored_clean_enabled ? 1.0f : 0.0f;
+            if (std::fabs(g.mon_anim_pos - monTarget) > 0.01f) {
+                g.mon_anim_pos += (monTarget - g.mon_anim_pos) * 0.25f;
+                if (std::fabs(g.mon_anim_pos - monTarget) <= 0.02f) g.mon_anim_pos = monTarget;
+                if (g.active_tab == 3) InvalidateRect(hwnd, &g.rcMonSliderCard, FALSE);
+            }
         } else if (wParam == TIMER_TELEMETRY) {
             g.stats = QueryMemoryStats();
             g.hw    = QueryHardwareTelemetry();
@@ -3479,7 +3547,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             bool skipFs = g.cfg.skip_fullscreen_game && IsFullscreenAppActive();
             if (!skipFs && !g.cleaning.load()) {
-                if (g.cfg.auto_clean_enabled && (g.cfg.auto_clean_scope == 0 || g.cfg.auto_clean_scope == 2))
+                if (g.cfg.monitored_clean_enabled)
                     EvaluateMonitoredProcesses();
                 if (g.cfg.auto_clean_scope == 0 || g.cfg.auto_clean_scope == 1) {
                     if (g.cfg.phys_threshold_enabled && g.stats.phys_pct >= static_cast<double>(g.cfg.auto_clean_threshold_pct)) {
@@ -3568,7 +3636,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v8.4", msgB);
+                UpdateTrayIcon(L"System Memory Manager v8.5", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -3659,6 +3727,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     else if (cid == 34) cd->clrText = COL_TEAL;                             // GPU %
                     else if (cid == 35) cd->clrText = COL_PURPLE;                           // GPU VRAM
                     else if (cid == 36) cd->clrText = COL_GREEN_LT;                         // Leak Trend
+                    else if (cid == 38) cd->clrText = COL_PURPLE;                           // Pagefile Owned
                     if (row >= 0 && static_cast<size_t>(row) < g.visible_proc_rows.size()) {
                         size_t pi = g.visible_proc_rows[row];
                         if (pi < g.processes.size()) {
@@ -3667,6 +3736,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                 if (IsProcessInExcluded(p)) cd->clrText = COL_GREEN_LT;
                                 else if (IsProcessInMonitored(p)) cd->clrText = COL_AMBER;
                                 else cd->clrText = COL_MUTED;
+                            } else if (cid == 38) {
+                                uint64_t pfDen = (g.stats.pagefile_disk_total > 0) ? g.stats.pagefile_disk_total
+                                               : ((g.stats.page_total > g.stats.phys_total) ? (g.stats.page_total - g.stats.phys_total) : g.stats.page_total);
+                                double pfPct = (pfDen > 0) ? (100.0 * static_cast<double>(p.pagefile_owned) / static_cast<double>(pfDen)) : 0.0;
+                                if (pfPct >= 25.0) cd->clrText = COL_RED_LT;
+                                else if (pfPct >= 10.0) cd->clrText = COL_AMBER;
+                                else cd->clrText = COL_PURPLE;
                             }
                             if (p.is_leaking) {
                                 cd->clrText = (cid == 36 || cid == 0) ? COL_RED_LT : COL_AMBER;
@@ -3782,6 +3858,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                     else if (mn)  val = L"Monitored";
                                     else if (p.is_elevated) val = L"Elevated";
                                     else val = L"Running";
+                                    break;
+                                }
+                                case 38: {
+                                    uint64_t pfDen = (g.stats.pagefile_disk_total > 0) ? g.stats.pagefile_disk_total
+                                                   : ((g.stats.page_total > g.stats.phys_total) ? (g.stats.page_total - g.stats.phys_total) : g.stats.page_total);
+                                    double pfPct = (pfDen > 0) ? (100.0 * static_cast<double>(p.pagefile_owned) / static_cast<double>(pfDen)) : 0.0;
+                                    val = FormatBytes(static_cast<int64_t>(p.pagefile_owned)) + L" (" + FormatPercent(pfPct, 1) + L")";
                                     break;
                                 }
                                 default: break;
@@ -4202,7 +4285,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.4", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.5", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -4309,7 +4392,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v8.4 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v8.5 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr

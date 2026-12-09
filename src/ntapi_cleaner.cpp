@@ -552,6 +552,37 @@ MemoryStats QueryMemoryStats() {
             ms.comp_ws_bytes   = static_cast<uint64_t>(ci2.WorkingSetSize);
             ms.comp_compressed = static_cast<uint64_t>(ci2.TotalCompressedSize);
         }
+        // Query actual on-disk pagefile.sys total/in-use/peak via SystemPageFileInformation (class 18)
+        struct SMM_SYSTEM_PAGEFILE_INFORMATION {
+            ULONG NextEntryOffset;
+            ULONG TotalSize;
+            ULONG TotalInUse;
+            ULONG PeakUsage;
+            USHORT NameLength;
+            USHORT NameMaxLength;
+            PWSTR  NameBuffer;
+        };
+        std::vector<BYTE> pfBuf(8192);
+        ULONG pfRet = 0;
+        LONG stPf = nt.NtQuerySystemInformation(18 /*SystemPageFileInformation*/, pfBuf.data(), static_cast<ULONG>(pfBuf.size()), &pfRet);
+        if (stPf == static_cast<LONG>(0xC0000004L) && pfRet > pfBuf.size() && pfRet <= 65536) {
+            pfBuf.resize(pfRet + 256);
+            stPf = nt.NtQuerySystemInformation(18, pfBuf.data(), static_cast<ULONG>(pfBuf.size()), &pfRet);
+        }
+        if (stPf == SMM_STATUS_SUCCESS && pfRet >= sizeof(SMM_SYSTEM_PAGEFILE_INFORMATION)) {
+            size_t off = 0;
+            while (off + sizeof(SMM_SYSTEM_PAGEFILE_INFORMATION) <= pfRet) {
+                auto* pf = reinterpret_cast<const SMM_SYSTEM_PAGEFILE_INFORMATION*>(pfBuf.data() + off);
+                ms.pagefile_disk_total += static_cast<uint64_t>(pf->TotalSize) * page_size;
+                ms.pagefile_disk_used  += static_cast<uint64_t>(pf->TotalInUse) * page_size;
+                ms.pagefile_disk_peak  += static_cast<uint64_t>(pf->PeakUsage) * page_size;
+                if (pf->NextEntryOffset == 0) break;
+                off += pf->NextEntryOffset;
+            }
+        }
+        if (ms.pagefile_disk_total == 0) {
+            ms.pagefile_disk_total = (ms.page_total > ms.phys_total) ? (ms.page_total - ms.phys_total) : ms.page_total;
+        }
     }
     return ms;
 }
@@ -839,6 +870,7 @@ std::vector<ProcessItem> EnumerateProcessesHierarchical() {
                         item.working_set      = pmc.WorkingSetSize;
                         item.peak_working_set = pmc.PeakWorkingSetSize;
                         item.private_bytes    = pmc.PrivateUsage;
+                        item.pagefile_owned   = pmc.PagefileUsage;
                         item.paged_pool       = pmc.QuotaPagedPoolUsage;
                         item.nonpaged_pool    = pmc.QuotaNonPagedPoolUsage;
                         item.page_faults      = pmc.PageFaultCount;

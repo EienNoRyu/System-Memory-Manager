@@ -75,6 +75,7 @@ AppConfig LoadAppConfig() {
 
     // Load Monitored rules (v7.8 Path+Filename format + backward-compatible legacy migration + deduplication)
     {
+        c.monitored_clean_enabled = GetPrivateProfileIntW(L"Monitored", L"Enabled", 1, path.c_str()) != 0;
         std::unordered_set<std::wstring> seenMon;
         int monCount = static_cast<int>(GetPrivateProfileIntW(L"Monitored", L"Count", 0, path.c_str()));
         for (int i = 0; i < monCount && i < 512; ++i) {
@@ -207,6 +208,7 @@ void SaveAppConfig(const AppConfig& c) {
     }
 
     WritePrivateProfileSectionW(L"Monitored", L"\0\0", path.c_str());
+    putB(L"Monitored", L"Enabled", c.monitored_clean_enabled);
     WritePrivateProfileStringW(L"Monitored", L"Count", std::to_wstring(c.monitored.size()).c_str(), path.c_str());
     for (size_t i = 0; i < c.monitored.size(); ++i) {
         const auto& r = c.monitored[i];

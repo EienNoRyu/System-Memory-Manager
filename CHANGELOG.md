@@ -1,3 +1,7 @@
+## v8.5
+- Added customizable `Pagefile Owned` column in Tab 1 (Process Memory) via Choose Columns, displaying each process's owned pagefile size in MB/GB alongside its percentage share of `pagefile.sys` (e.g., `7.00 GB (23.3%)`) backed by NTAPI `SystemPageFileInformation` (class 18) and `PROCESS_MEMORY_COUNTERS_EX::PagefileUsage`, with numeric Tri-State sorting and threshold highlighting.
+- Added animated `MONITORED RAM CLEAN: ON / OFF` toggle slider card with custom radar-eye icon, emerald/slate status colors, and persisted config state (`[Monitored] Enabled=1/0`) in Tab 3 (Monitored Auto-Clean).
+
 ## v8.4
 - Locked all Performance tab background gridlines permanently fixed (removed sub-tick horizontal grid shift so only the 60 FPS flowing spline curves glide smoothly across a stationary grid).
 

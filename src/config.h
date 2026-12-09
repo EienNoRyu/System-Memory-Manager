@@ -14,6 +14,7 @@ constexpr uint64_t DEFAULT_SI_PROC_COL_MASK = 0x00000000000000FFULL;
 struct AppConfig {
     uint32_t mask                     = REDUCT_MASK_ALL;
     bool     auto_clean_enabled       = false;
+    bool     monitored_clean_enabled  = true;
     int      auto_clean_interval_sec  = 300;
     bool     phys_threshold_enabled   = true;
     int      auto_clean_threshold_pct = 85;

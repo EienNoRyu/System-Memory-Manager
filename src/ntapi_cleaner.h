@@ -43,6 +43,9 @@ struct MemoryStats {
     uint64_t page_avail         = 0;
     uint64_t page_used          = 0;
     double   page_pct           = 0.0;
+    uint64_t pagefile_disk_total = 0;
+    uint64_t pagefile_disk_used  = 0;
+    uint64_t pagefile_disk_peak  = 0;
 
     uint64_t standby_bytes      = 0;
     uint64_t standby_prio[8]    = {};
@@ -113,6 +116,7 @@ struct ProcessItem {
     uint64_t     working_set        = 0;
     uint64_t     peak_working_set   = 0;
     uint64_t     private_bytes      = 0;
+    uint64_t     pagefile_owned     = 0;
     uint64_t     virtual_size       = 0;
     uint64_t     paged_pool         = 0;
     uint64_t     nonpaged_pool      = 0;
