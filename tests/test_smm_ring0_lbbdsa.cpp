@@ -362,6 +362,120 @@ int wmain() {
               ", Watchdog=" + std::to_string(hkLoaded.leak_watchdog_enabled ? 1 : 0));
     }
 
+    // 24. Issue #22 Verification: Per-Process Handle-Type Breakdown (0x40 + NtQueryObject) & Safe Orphan-Handle Closer
+    {
+        ProcessHandleBreakdown bd = QueryProcessHandleBreakdown(piExcl.dwProcessId, 32);
+        uint32_t blockedClose = CloseProcessOrphanHandles(4, { reinterpret_cast<HANDLE>(0x4) });
+        uint32_t closedLive = 0;
+        if (!bd.closable_samples.empty()) {
+            closedLive = CloseProcessOrphanHandles(piExcl.dwProcessId, { bd.closable_samples[0].handle_value });
+        }
+        std::string topTypes;
+        for (size_t i = 0; i < bd.by_type.size() && i < 4; ++i) {
+            if (i > 0) topTypes += ", ";
+            std::string tn(bd.by_type[i].type_name.begin(), bd.by_type[i].type_name.end());
+            topTypes += tn + "=" + std::to_string(bd.by_type[i].count);
+        }
+        Check("24. Issue #22 Per-Process Handle-Type Breakdown (0x40 + NtQueryObject) & Orphan Closer",
+              bd.total_handles > 0 && !bd.by_type.empty() && blockedClose == 0 && (bd.closable_samples.empty() || closedLive == 1),
+              "Total=" + std::to_string(bd.total_handles) + ", Types=" + std::to_string(bd.by_type.size()) +
+              " [" + topTypes + "], SafeClosable=" + std::to_string(bd.closable_count) +
+              ", LiveClosed=" + std::to_string(closedLive) + ", BlockedPID4=" + std::to_string(blockedClose));
+    }
+
+    // 25. Issue #23 Verification: Kernel Pool Tag -> Exact .sys Driver Attribution (EnumDeviceDrivers + PE Scan)
+    {
+        KernelLeakSnapshot dsnap = QueryKernelLeakSnapshot(20, 40);
+        size_t attributed = 0, withVer = 0;
+        std::string sampleDrv;
+        for (const auto& pt : dsnap.top_pool_tags) {
+            if (!pt.driver_name.empty()) {
+                attributed++;
+                if (!pt.driver_version.empty()) withVer++;
+                if (sampleDrv.empty()) {
+                    std::string tg(pt.tag.begin(), pt.tag.end());
+                    std::string dn(pt.driver_name.begin(), pt.driver_name.end());
+                    std::string dv(pt.driver_version.begin(), pt.driver_version.end());
+                    sampleDrv = tg + "->" + dn + "(" + dv + ")";
+                }
+            }
+        }
+        Check("25. Issue #23 Kernel Pool Tag -> Exact .sys Driver Attribution (EnumDeviceDrivers + PE Scan)",
+              !dsnap.top_pool_tags.empty() && attributed >= 5 && withVer >= 5,
+              "Attributed=" + std::to_string(attributed) + "/" + std::to_string(dsnap.top_pool_tags.size()) +
+              ", WithVersion=" + std::to_string(withVer) + ", Sample=" + sampleDrv);
+    }
+
+    // 26. Issue #24 Verification: Intelligent Game & Workload Profiles (Auto-Pause Periodic Cleans + Adaptive Shield)
+    {
+        std::vector<ProcessItem> stdProcs;
+        ProcessItem p1{}; p1.name = L"notepad.exe"; stdProcs.push_back(p1);
+        auto stStd = EvaluateWorkloadProfile(stdProcs, REDUCT_MASK_ALL, false, 300,
+                                             L"GenshinImpact.exe;Client-Win64-Shipping.exe", L"InstantReplay.exe;ffmpeg.exe");
+        std::vector<ProcessItem> gameProcs = stdProcs;
+        ProcessItem pGame{}; pGame.name = L"GenshinImpact.exe"; gameProcs.push_back(pGame);
+        auto stGame = EvaluateWorkloadProfile(gameProcs, REDUCT_MASK_ALL, false, 300,
+                                              L"GenshinImpact.exe;Client-Win64-Shipping.exe", L"InstantReplay.exe;ffmpeg.exe");
+        std::vector<ProcessItem> recProcs = stdProcs;
+        ProcessItem pRec{}; pRec.name = L"ffmpeg.exe"; recProcs.push_back(pRec);
+        auto stRec = EvaluateWorkloadProfile(recProcs, REDUCT_MASK_ALL, false, 300,
+                                             L"GenshinImpact.exe;Client-Win64-Shipping.exe", L"InstantReplay.exe;ffmpeg.exe");
+        std::vector<ProcessItem> bothProcs = gameProcs; bothProcs.push_back(pRec);
+        auto stBoth = EvaluateWorkloadProfile(bothProcs, REDUCT_MASK_ALL, false, 300,
+                                              L"GenshinImpact.exe;Client-Win64-Shipping.exe", L"InstantReplay.exe;ffmpeg.exe");
+        bool okProf = (stStd.active_profile == WorkloadProfile::Standard && !stStd.pause_periodic_clean &&
+                       stGame.active_profile == WorkloadProfile::Gaming && stGame.pause_periodic_clean &&
+                       stGame.effective_mask == REDUCT_MASK_GAMING && stGame.effective_force_ring0 &&
+                       stRec.active_profile == WorkloadProfile::Recording && !stRec.pause_periodic_clean &&
+                       stRec.effective_force_ring0 &&
+                       stBoth.active_profile == WorkloadProfile::GamingAndRecording && stBoth.pause_periodic_clean);
+        Check("26. Issue #24 Intelligent Game & Workload Profiles (Gaming/Recording/Auto-Pause)",
+              okProf,
+              "StdPause=0, GamePause=" + std::to_string(stGame.pause_periodic_clean ? 1 : 0) +
+              ", RecForceR0=" + std::to_string(stRec.effective_force_ring0 ? 1 : 0) +
+              ", BothPause=" + std::to_string(stBoth.pause_periodic_clean ? 1 : 0));
+    }
+
+    // 27. Issue #25 Verification: Windows Service-Aware Restart in Leak Hunter (svchost.exe Service Map + Critical Guard)
+    {
+        KernelLeakSnapshot ssnap = QueryKernelLeakSnapshot(60, 10);
+        size_t svcHostsFound = 0;
+        std::wstring sampleSvc;
+        for (const auto& he : ssnap.top_handle_procs) {
+            if (!he.hosted_services.empty()) {
+                svcHostsFound++;
+                if (sampleSvc.empty()) sampleSvc = he.hosted_services[0];
+            }
+        }
+        std::wstring critDetail;
+        bool blockedRpc = !RestartWindowsServiceByName(L"RpcSs", &critDetail);
+        std::string sName(sampleSvc.begin(), sampleSvc.end());
+        Check("27. Issue #25 Windows Service-Aware Restart (svchost Service Mapping + Critical OS Guard)",
+              svcHostsFound >= 1 && blockedRpc,
+              "ServiceHostsMapped=" + std::to_string(svcHostsFound) + ", SampleSvc=" + sName +
+              ", BlockedCriticalRpcSs=" + std::to_string(blockedRpc ? 1 : 0));
+    }
+
+    // 28. Issue #26 Verification: Memory Compression Store Auto-Governor + Apex Config Persistence
+    {
+        CompressionStoreTelemetry ct{};
+        int64_t govFreed = 0;
+        (void)RunCompressionGovernorTick(512, 55.0, &govFreed, &ct);
+        AppConfig ac{};
+        ac.workload_profiles_enabled = true;
+        ac.comp_governor_enabled     = true;
+        ac.comp_governor_ws_mb       = 640;
+        ac.comp_governor_ratio_pct   = 60;
+        SaveAppConfig(ac);
+        AppConfig acL = LoadAppConfig();
+        std::string reasonStr(ct.reason.begin(), ct.reason.end());
+        Check("28. Issue #26 Memory Compression Store Auto-Governor & Apex Config Persistence",
+              !ct.reason.empty() && acL.workload_profiles_enabled && acL.comp_governor_enabled &&
+              acL.comp_governor_ws_mb == 640 && acL.comp_governor_ratio_pct == 60,
+              "Available=" + std::to_string(ct.available ? 1 : 0) + ", Reason=\"" + reasonStr +
+              "\", CfgWsMB=" + std::to_string(acL.comp_governor_ws_mb));
+    }
+
     RequestCleanerShutdown();
     // Clean teardown
     if (piMon.hProcess) { TerminateProcess(piMon.hProcess, 0); WaitForSingleObject(piMon.hProcess, 2000); CloseHandle(piMon.hProcess); CloseHandle(piMon.hThread); }
