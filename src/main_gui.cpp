@@ -255,6 +255,8 @@ struct AppState {
     bool  proc_tree_expanded   = true;
     std::unordered_set<DWORD> collapsed_pids;
     std::unordered_set<DWORD> checked_pids;
+    std::unordered_set<std::wstring> mon_checked_keys;
+    std::unordered_set<std::wstring> excl_checked_keys;
     std::vector<size_t> visible_proc_rows;
     HIMAGELIST hProcIcons      = nullptr;
     HIMAGELIST hProcChkIcons   = nullptr;
@@ -625,7 +627,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v8.8 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v8.9 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -724,7 +726,9 @@ void StartAsyncClean(uint32_t mask, const std::wstring& source, bool is_manual) 
         AcquireSRWLockExclusive(&g.report_lock);
         g.last_report = std::move(rep); g.has_report = true;
         ReleaseSRWLockExclusive(&g.report_lock);
-        if (!willBg) g.cleaning.store(false);
+        // v8.9 FIX: Release g.cleaning immediately when foreground completes (~1-2s) so Quick Clean / Clean Memory
+        // are NEVER locked out while BG_DRAIN finishes Modified/Combine asynchronously in the background!
+        g.cleaning.store(false);
         PostMessageW(g.hwnd, WM_CLEAN_COMPLETE, willBg ? 1 : 0, 0);
         return 0;
     }, job, 0, nullptr);
@@ -1261,13 +1265,29 @@ void HandleSnapshotDiff(HWND hwnd) {
     MessageBoxW(hwnd, (report + L"\r\nSaved to: " + diffPath).c_str(), L"Memory Snapshot Diff Report", MB_OK | MB_ICONINFORMATION);
 }
 
+std::vector<int> GetSelectedMonitoredIndices() {
+    std::vector<int> out;
+    if (!g.listMonitored) return out;
+    int count = ListView_GetItemCount(g.listMonitored);
+    for (int i = 0; i < count && static_cast<size_t>(i) < g.cfg.monitored.size(); ++i) {
+        bool chk = (ListView_GetCheckState(g.listMonitored, i) != 0);
+        bool sel = (ListView_GetItemState(g.listMonitored, i, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+        if (chk || sel) out.push_back(i);
+    }
+    return out;
+}
+
 void PopulateMonitoredList() {
     if (!g.listMonitored) return;
     g.populating_monitored = true;
+    int topIdx = ListView_GetTopIndex(g.listMonitored);
+    int curCount = ListView_GetItemCount(g.listMonitored);
+    bool rebuild = (curCount != static_cast<int>(g.cfg.monitored.size()));
     SendMessageW(g.listMonitored, WM_SETREDRAW, FALSE, 0);
-    ListView_DeleteAllItems(g.listMonitored);
+    if (rebuild) ListView_DeleteAllItems(g.listMonitored);
     for (size_t i = 0; i < g.cfg.monitored.size(); ++i) {
         auto& r = g.cfg.monitored[i];
+        r.enabled = true;
         uint64_t totalWs = 0; int instCount = 0;
         std::wstring pathStr = !r.exe_path.empty() ? r.exe_path : r.name;
         for (const auto& p : g.processes) {
@@ -1277,30 +1297,56 @@ void PopulateMonitoredList() {
                 if (r.exe_path.empty() && !p.exe_path.empty()) { r.exe_path = p.exe_path; pathStr = p.exe_path; }
             }
         }
-        std::wstring instStr = (instCount > 0)
-            ? (std::to_wstring(instCount) + (instCount == 1 ? L" running" : L" instances"))
-            : L"Offline";
+        std::wstring key = NormalizeProcessPathKey(r.exe_path, r.name);
+        bool isChecked = (g.mon_checked_keys.count(key) > 0);
+        std::wstring instStr = std::to_wstring(instCount);
+        std::wstring stateStr = (instCount > 0) ? L"Running" : L"Not Running";
+        double ramPct = (g.stats.phys_total > 0)
+            ? (100.0 * static_cast<double>(totalWs) / static_cast<double>(g.stats.phys_total)) : 0.0;
+        std::wstring ramStr = FormatPercent(ramPct, 2) + L" (" + FormatBytes(static_cast<int64_t>(totalWs)) + L")";
+        std::wstring threshStr = std::to_wstring(r.threshold_mb) + L" MB";
+        std::wstring cdStr = std::to_wstring(r.cooldown_sec) + L" s";
+        std::wstring cleanStr = std::to_wstring(r.times_cleaned);
+
         int icoIdx = !r.exe_path.empty() ? GetOrCacheProcessIcon(r.exe_path) : g.mon_badge_icon;
         if (icoIdx == g.default_proc_icon) icoIdx = g.mon_badge_icon;
 
-        LVITEMW lvi{}; lvi.mask = LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE;
-        lvi.iItem = static_cast<int>(i); lvi.lParam = static_cast<LPARAM>(i); lvi.iImage = icoIdx;
-        lvi.pszText = const_cast<LPWSTR>(instStr.c_str());
-        ListView_InsertItem(g.listMonitored, &lvi);
-        ListView_SetCheckState(g.listMonitored, static_cast<int>(i), r.enabled ? TRUE : FALSE);
+        // Pack running flag & over-threshold flag into lParam for fast NM_CUSTOMDRAW coloring
+        LPARAM meta = static_cast<LPARAM>(i)
+                    | ((instCount > 0) ? (1LL << 20) : 0LL)
+                    | ((totalWs >= static_cast<uint64_t>(r.threshold_mb) * 1024ULL * 1024ULL) ? (1LL << 21) : 0LL)
+                    | ((r.times_cleaned > 0) ? (1LL << 22) : 0LL);
 
-        std::wstring s2 = FormatBytes(static_cast<int64_t>(totalWs));
-        std::wstring s3 = std::to_wstring(r.threshold_mb) + L" MB";
-        std::wstring s4 = std::to_wstring(r.cooldown_sec) + L" s";
-        std::wstring s5 = std::to_wstring(r.times_cleaned);
-        ListView_SetItemText(g.listMonitored, static_cast<int>(i), 1, const_cast<LPWSTR>(r.name.c_str()));
-        ListView_SetItemText(g.listMonitored, static_cast<int>(i), 2, const_cast<LPWSTR>(pathStr.c_str()));
-        ListView_SetItemText(g.listMonitored, static_cast<int>(i), 3, const_cast<LPWSTR>(s2.c_str()));
-        ListView_SetItemText(g.listMonitored, static_cast<int>(i), 4, const_cast<LPWSTR>(s3.c_str()));
-        ListView_SetItemText(g.listMonitored, static_cast<int>(i), 5, const_cast<LPWSTR>(s4.c_str()));
-        ListView_SetItemText(g.listMonitored, static_cast<int>(i), 6, const_cast<LPWSTR>(s5.c_str()));
+        if (rebuild) {
+            LVITEMW lvi{}; lvi.mask = LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE;
+            lvi.iItem = static_cast<int>(i); lvi.lParam = meta; lvi.iImage = icoIdx;
+            lvi.pszText = const_cast<LPWSTR>(r.name.c_str());
+            ListView_InsertItem(g.listMonitored, &lvi);
+        } else {
+            LVITEMW lvi{}; lvi.mask = LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE;
+            lvi.iItem = static_cast<int>(i); lvi.lParam = meta; lvi.iImage = icoIdx;
+            lvi.pszText = const_cast<LPWSTR>(r.name.c_str());
+            ListView_SetItem(g.listMonitored, &lvi);
+        }
+        ListView_SetCheckState(g.listMonitored, static_cast<int>(i), isChecked ? TRUE : FALSE);
+        if (rebuild || isChecked) {
+            ListView_SetItemState(g.listMonitored, static_cast<int>(i), isChecked ? LVIS_SELECTED : 0, LVIS_SELECTED);
+        }
+
+        ListView_SetItemText(g.listMonitored, static_cast<int>(i), 1, const_cast<LPWSTR>(instStr.c_str()));
+        ListView_SetItemText(g.listMonitored, static_cast<int>(i), 2, const_cast<LPWSTR>(stateStr.c_str()));
+        ListView_SetItemText(g.listMonitored, static_cast<int>(i), 3, const_cast<LPWSTR>(pathStr.c_str()));
+        ListView_SetItemText(g.listMonitored, static_cast<int>(i), 4, const_cast<LPWSTR>(ramStr.c_str()));
+        ListView_SetItemText(g.listMonitored, static_cast<int>(i), 5, const_cast<LPWSTR>(threshStr.c_str()));
+        ListView_SetItemText(g.listMonitored, static_cast<int>(i), 6, const_cast<LPWSTR>(cdStr.c_str()));
+        ListView_SetItemText(g.listMonitored, static_cast<int>(i), 7, const_cast<LPWSTR>(cleanStr.c_str()));
+    }
+    if (rebuild && topIdx > 0 && topIdx < static_cast<int>(g.cfg.monitored.size())) {
+        ListView_EnsureVisible(g.listMonitored, static_cast<int>(g.cfg.monitored.size()) - 1, FALSE);
+        ListView_EnsureVisible(g.listMonitored, topIdx, FALSE);
     }
     SendMessageW(g.listMonitored, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g.listMonitored, nullptr, FALSE);
     g.populating_monitored = false;
     UpdateTabLabels();
 }
@@ -1330,7 +1376,7 @@ void PopulateExcludedList() {
         lvi.iItem = static_cast<int>(i); lvi.lParam = static_cast<LPARAM>(i); lvi.iImage = icoIdx;
         lvi.pszText = const_cast<LPWSTR>(instStr.c_str());
         ListView_InsertItem(g.listExcluded, &lvi);
-        ListView_SetCheckState(g.listExcluded, static_cast<int>(i), TRUE);
+        ListView_SetCheckState(g.listExcluded, static_cast<int>(i), FALSE);
 
         double ramPct = (g.stats.phys_total > 0) ? (100.0 * static_cast<double>(totalWs) / static_cast<double>(g.stats.phys_total)) : 0.0;
         std::wstring wsStr = FormatPercent(ramPct, 2) + L" (" + FormatBytes(static_cast<int64_t>(totalWs)) + L")";
@@ -1394,8 +1440,13 @@ void EvaluateMonitoredProcesses(bool force_now = false) {
     bool any_triggered = false;
     int total_procs_cleaned = 0;
     int64_t total_freed = 0;
-    for (auto& r : g.cfg.monitored) {
-        if (!r.enabled) continue;
+    std::unordered_set<int> selectedSet;
+    if (force_now && g.active_tab == 3) {
+        for (int idx : GetSelectedMonitoredIndices()) selectedSet.insert(idx);
+    }
+    for (size_t ri = 0; ri < g.cfg.monitored.size(); ++ri) {
+        auto& r = g.cfg.monitored[ri];
+        if (force_now && !selectedSet.empty() && !selectedSet.count(static_cast<int>(ri))) continue;
         if (!force_now && r.last_clean_ms != 0 && (now - r.last_clean_ms) < (static_cast<uint64_t>(r.cooldown_sec) * 1000ULL)) continue;
         uint64_t limit_bytes = static_cast<uint64_t>(r.threshold_mb) * 1024ULL * 1024ULL;
         // Sum Combined Working Set across ALL running instances of this rule (matches UI "Combined RAM" column!)
@@ -1450,7 +1501,9 @@ void EvaluateMonitoredProcesses(bool force_now = false) {
                            L" process(es), freed " + FormatBytes(total_freed) + L".");
         }
     } else if (force_now) {
-        SetStatusToast(L"No enabled running monitored processes found to clean.");
+        SetStatusToast(selectedSet.empty()
+            ? L"No running monitored processes found to clean."
+            : L"None of the selected monitored processes are currently running.");
     }
 }
 
@@ -1529,9 +1582,32 @@ void SelectAllListView(HWND lv, bool sel = true) {
         UpdateWindow(lv);
         return;
     }
+    if (lv == g.listMonitored) {
+        g.populating_monitored = true;
+        g.mon_checked_keys.clear();
+        for (int i = 0; i < count && static_cast<size_t>(i) < g.cfg.monitored.size(); ++i) {
+            if (sel) g.mon_checked_keys.insert(NormalizeProcessPathKey(g.cfg.monitored[i].exe_path, g.cfg.monitored[i].name));
+            ListView_SetCheckState(lv, i, sel ? TRUE : FALSE);
+            ListView_SetItemState(lv, i, sel ? LVIS_SELECTED : 0, sel ? LVIS_SELECTED : (LVIS_SELECTED | LVIS_FOCUSED));
+        }
+        g.mon_all_checked = sel;
+        if (!sel) ListView_SetSelectionMark(lv, -1);
+        g.populating_monitored = false;
+        SetStatusToast(sel
+            ? (L"Selected all " + std::to_wstring(count) + L" monitored process(es). Edit Threshold/Cooldown and click '+ Add / Update' to bulk-apply.")
+            : L"Cleared monitored process selection.");
+        if (count > 0) ListView_RedrawItems(lv, 0, count - 1);
+        InvalidateRect(lv, nullptr, FALSE);
+        UpdateWindow(lv);
+        return;
+    }
     UINT val = sel ? LVIS_SELECTED : 0;
-    for (int i = 0; i < count; ++i) ListView_SetItemState(lv, i, val, sel ? LVIS_SELECTED : (LVIS_SELECTED | LVIS_FOCUSED));
+    for (int i = 0; i < count; ++i) {
+        ListView_SetCheckState(lv, i, sel ? TRUE : FALSE);
+        ListView_SetItemState(lv, i, val, sel ? LVIS_SELECTED : (LVIS_SELECTED | LVIS_FOCUSED));
+    }
     if (!sel) ListView_SetSelectionMark(lv, -1);
+    if (count > 0) ListView_RedrawItems(lv, 0, count - 1);
     InvalidateRect(lv, nullptr, FALSE);
     UpdateWindow(lv);
 }
@@ -1786,11 +1862,16 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
                     ULONGLONG now = GetTickCount64();
                     double elSec = (g.reg_start_ms[ridx] > 0 && now >= g.reg_start_ms[ridx])
                                    ? (static_cast<double>(now - g.reg_start_ms[ridx]) / 1000.0) : 0.0;
-                    double remSec = std::max(0.1, estSec - elSec);
-                    fillRatio = std::clamp(remSec / estSec, 0.06, 1.0);
-                    fillCol = COL_AMBER;
                     wchar_t cbuf[32] = {};
-                    swprintf(cbuf, 31, L"%.1fs left", remSec);
+                    if (elSec < estSec) {
+                        double remSec = std::max(0.1, estSec - elSec);
+                        fillRatio = std::clamp(remSec / estSec, 0.08, 1.0);
+                        swprintf(cbuf, 31, L"%.1fs left", remSec);
+                    } else {
+                        fillRatio = 0.25 + 0.55 * (0.5 + 0.5 * std::sin(elSec * 4.0));
+                        swprintf(cbuf, 31, L"%.1fs...", elSec);
+                    }
+                    fillCol = COL_AMBER;
                     barTxt = cbuf;
                 } else {
                     fillRatio = 0.15;
@@ -2126,7 +2207,7 @@ void DrawMonitoredSliderCard(HDC hdc, RECT rCard) {
     SelectObject(hdc, g.hFontSmall);
     SetTextColor(hdc, on ? COL_TEAL : COL_MUTED);
     RECT rSub{ icoX + icoSz + 10, g.rcMonSliderCard.top + 26, sx - 8, g.rcMonSliderCard.bottom - 6 };
-    DrawTextW(hdc, on ? L"Auto-cleaning active for enabled rules" : L"Slide to enable automatic RAM cleaning", -1, &rSub, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(hdc, on ? L"Auto-cleaning active for all listed rules" : L"Slide to enable automatic RAM cleaning", -1, &rSub, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(hdc, of);
 }
 
@@ -2135,10 +2216,11 @@ void DrawTopMetricCard(HDC hdc, RECT rc, const std::wstring& leftTitle, COLORREF
     DrawRoundBox(hdc, rc, COL_PANEL, COL_BORDER, 8, 1);
     SetBkMode(hdc, TRANSPARENT);
     HGDIOBJ of = SelectObject(hdc, g.hFontBold); SetTextColor(hdc, leftCol);
-    RECT rL{ rc.left + 10, rc.top + 6, rc.right - 10, rc.top + 22 };
+    RECT rL{ rc.left + 10, rc.top + 5, rc.right - 14, rc.top + 23 };
     DrawTextW(hdc, leftTitle.c_str(), -1, &rL, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(hdc, g.hFontSmall); SetTextColor(hdc, rightCol);
-    DrawTextW(hdc, rightTitle.c_str(), -1, &rL, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+    RECT rR{ rc.left + 10, rc.top + 5, rc.right - 14, rc.top + 23 };
+    DrawTextW(hdc, rightTitle.c_str(), -1, &rR, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
 
     RECT barBg{ rc.left + 10, rc.top + 26, rc.right - 10, rc.bottom - 8 };
     DrawRoundBox(hdc, barBg, COL_CARD, COL_BORDER, 6, 1);
@@ -2761,7 +2843,7 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v8.8", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v8.9", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -2826,7 +2908,7 @@ void PaintWindow(HWND hwnd) {
         DrawRoundBox(mem, rCard, COL_PANEL, COL_BORDER, 8, 1);
         of = SelectObject(mem, g.hFontBold); SetTextColor(mem, COL_BLUE_LT);
         RECT rH{ rCard.left + 12, rCard.top + 6, rCard.right - 12, rCard.top + 24 };
-        DrawTextW(mem, L"Add / Configure Process for Automatic RAM Monitoring + Cleaning (Click any row to edit threshold)", -1, &rH, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(mem, L"Add / Configure Monitored Processes (Check/Select 1+ rows -> set Threshold/Cooldown -> click '+ Add / Update')", -1, &rH, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(mem, g.hFontSmall); SetTextColor(mem, COL_MUTED);
         RECT l1{ rCard.left + 12,  rCard.top + 32, rCard.left + 74,  rCard.top + 56 };
         RECT l2{ rCard.left + 306, rCard.top + 32, rCard.left + 448, rCard.top + 56 };
@@ -3358,9 +3440,9 @@ void LayoutControls(HWND hwnd) {
     place(g.btnProcClear,    320,     188, 78,  28);
     place(g.btnProcExport,   404,     188, 114, 28);
     place(g.btnProcSnapDiff, 524,     188, 96,  28);
-    place(g.btnProcClean,    w - 742, 188, 110, 28);
-    place(g.btnProcMonitor,  w - 626, 188, 172, 28);
-    place(g.btnProcExclude,  w - 448, 188, 126, 28);
+    place(g.btnProcClean,    w - 760, 188, 110, 28);
+    place(g.btnProcMonitor,  w - 644, 188, 172, 28);
+    place(g.btnProcExclude,  w - 466, 188, 144, 28);
     place(g.btnProcRestart,  w - 316, 188, 126, 28);
     g.rcIpBox = RECT{ w - 184, 188, w - 140, 216 };
     place(g.btnProcKill,     w - 130, 188, 116, 28);
@@ -3439,10 +3521,10 @@ void LayoutControls(HWND hwnd) {
         g.last_layout_w = w;
         std::vector<int> procW;
         for (int cid : g.visible_proc_cols) procW.push_back(kProcCols[cid].weight);
-        static const int kMonW[7]  = { 11, 16, 33, 12, 10, 9, 9 };
+        static const int kMonW[8]  = { 17, 7, 9, 27, 14, 9, 8, 9 };
         static const int kExclW[5] = { 13, 18, 37, 17, 15 };
         if (!procW.empty() && !HasSavedProcColWidths()) AutoSizeListViewColumns(g.listProcs, procW.data(), static_cast<int>(procW.size()), w - 28);
-        AutoSizeListViewColumns(g.listMonitored, kMonW,  7, w - 28);
+        AutoSizeListViewColumns(g.listMonitored, kMonW,  8, w - 28);
         AutoSizeListViewColumns(g.listExcluded,  kExclW, 5, w - 28);
     }
     InvalidateRect(hwnd, nullptr, FALSE);
@@ -3572,9 +3654,9 @@ void CreateUI(HWND hwnd) {
                                       0, 0, 500, 300, hwnd, reinterpret_cast<HMENU>(IDC_LIST_MONITORED), nullptr, nullptr);
     styleLV(g.listMonitored, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_CHECKBOXES | LVS_EX_HEADERDRAGDROP);
     if (g.hProcIcons) ListView_SetImageList(g.listMonitored, g.hProcIcons, LVSIL_SMALL);
-    const wchar_t* mCols[7] = { L"[x] Instances", L"Process Name", L"Full Path (Path+Filename)", L"Combined RAM", L"Threshold (MB)", L"Cooldown (s)", L"Times Cleaned" };
-    const int mWidths[7]    = { 130, 180, 320, 120, 120, 105, 120 };
-    for (int i = 0; i < 7; ++i) {
+    const wchar_t* mCols[8] = { L"[x] Process Name", L"Instances", L"State", L"Full Path (Path+Filename)", L"Total RAM Used", L"Threshold (MB)", L"Cooldown (s)", L"Times Cleaned" };
+    const int mWidths[8]    = { 210, 80, 105, 340, 165, 110, 95, 105 };
+    for (int i = 0; i < 8; ++i) {
         LVCOLUMNW lvc{ LVCF_TEXT | LVCF_WIDTH, 0, mWidths[i], const_cast<LPWSTR>(mCols[i]), 0, 0, 0, 0, 0, 0, 0 };
         ListView_InsertColumn(g.listMonitored, i, &lvc);
     }
@@ -3686,7 +3768,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g.hwndIpPopup = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             L"SMMIpPopupClass", L"", WS_POPUP,
-            0, 0, 346, 112, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr
+            0, 0, 380, 114, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr
         );
         g.mon_anim_pos  = g.cfg.monitored_clean_enabled ? 1.0f : 0.0f;
         CreateUI(hwnd);
@@ -3948,6 +4030,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
             else if (g.active_tab == 2) { RECT pa{ 14, 154, rc.right - 14, rc.bottom - 28 }; InvalidateRect(hwnd, &pa, FALSE); }
+            else if (g.active_tab == 3) {
+                uint64_t nowMon = GetTickCount64();
+                if (g.processes.empty() || (nowMon - g.last_proc_enum_ms) >= 2000ULL) {
+                    g.processes = EnumerateProcessesHierarchical();
+                    g.last_proc_enum_ms = nowMon;
+                }
+                PopulateMonitoredList();
+            }
         } else if (wParam == TIMER_CLEAN_COUNTDOWN) {
             if (g.clean_ui_active && g.active_tab == 0) {
                 for (int i = 0; i < 10; ++i) if (g.chkRegions[i]) InvalidateRect(g.chkRegions[i], nullptr, FALSE);
@@ -3964,11 +4054,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 int py = cur.y + 18;
                 MONITORINFO mi{}; mi.cbSize = sizeof(mi);
                 if (GetMonitorInfoW(MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST), &mi)) {
-                    if (px + 346 > mi.rcWork.right - 8) px = mi.rcWork.right - 354;
+                    if (px + 380 > mi.rcWork.right - 8) px = mi.rcWork.right - 388;
                     if (px < mi.rcWork.left + 8) px = mi.rcWork.left + 8;
-                    if (py + 112 > mi.rcWork.bottom - 8) py = cur.y - 122;
+                    if (py + 114 > mi.rcWork.bottom - 8) py = cur.y - 124;
                 }
-                SetWindowPos(g.hwndIpPopup, HWND_TOPMOST, px, py, 346, 112, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                SetWindowPos(g.hwndIpPopup, HWND_TOPMOST, px, py, 380, 114, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 InvalidateRect(g.hwndIpPopup, nullptr, FALSE);
                 g.ip_popup_visible = true;
             }
@@ -3996,19 +4086,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CLEAN_COMPLETE: {
         bool waitingBg = (wParam != 0) && g.bg_drain_active;
+        // v8.9 FIX: Always re-enable clean buttons as soon as foreground finishes (~1-2s).
+        // If BG_DRAIN is active, keep region progress bars updating live in-place without locking the user out!
+        EnableWindow(g.btnQuickClean, TRUE); EnableWindow(g.btnRunClean, TRUE);
+        if (g.btnPurgeP0) EnableWindow(g.btnPurgeP0, TRUE);
+        if (g.btnPurgeSbAll) EnableWindow(g.btnPurgeSbAll, TRUE);
+        UpdateCleanButtonLabels();
         if (!waitingBg) {
             g.clean_ui_active = false;
             g.bg_drain_active = false;
             KillTimer(hwnd, TIMER_CLEAN_COUNTDOWN);
-            EnableWindow(g.btnQuickClean, TRUE); EnableWindow(g.btnRunClean, TRUE);
-            if (g.btnPurgeP0) EnableWindow(g.btnPurgeP0, TRUE);
-            if (g.btnPurgeSbAll) EnableWindow(g.btnPurgeSbAll, TRUE);
-            UpdateCleanButtonLabels();
-        } else {
-            SetWindowTextW(g.btnQuickClean, L"Draining RAM...");
-            SetWindowTextW(g.btnRunClean,   L"Draining Modified / Compression Lists in Background...");
-            InvalidateRect(g.btnQuickClean, nullptr, FALSE);
-            InvalidateRect(g.btnRunClean,   nullptr, FALSE);
         }
         std::wstring text; CleanReport repCopy{}; bool hasRep = false;
         AcquireSRWLockShared(&g.report_lock);
@@ -4020,7 +4107,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v8.8", msgB);
+                UpdateTrayIcon(L"System Memory Manager v8.9", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -4040,10 +4127,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_BG_DRAIN_DONE: {
         g.bg_drain_active = false;
-        g.clean_ui_active = false;
-        g.cleaning.store(false);
-        KillTimer(hwnd, TIMER_CLEAN_COUNTDOWN);
-        for (int i = 0; i < 10; ++i) g.reg_clean_state[i] = 0;
+        if (!g.cleaning.load()) {
+            g.clean_ui_active = false;
+            KillTimer(hwnd, TIMER_CLEAN_COUNTDOWN);
+            for (int i = 0; i < 10; ++i) g.reg_clean_state[i] = 0;
+        }
 
         EnableWindow(g.btnQuickClean, TRUE); EnableWindow(g.btnRunClean, TRUE);
         if (g.btnPurgeP0) EnableWindow(g.btnPurgeP0, TRUE);
@@ -4084,6 +4172,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (!isSel && nm->idFrom == IDC_LIST_PROCESSES && row >= 0 && static_cast<size_t>(row) < g.visible_proc_rows.size()) {
                     size_t pi = g.visible_proc_rows[row];
                     if (pi < g.processes.size() && g.checked_pids.count(g.processes[pi].pid)) isSel = true;
+                } else if (!isSel && (nm->idFrom == IDC_LIST_MONITORED || nm->idFrom == IDC_LIST_EXCLUDED)) {
+                    if (ListView_GetCheckState(nm->hwndFrom, row) != 0) isSel = true;
                 }
                 COLORREF rowBg = (row % 2 == 0) ? COL_PANEL : COL_ROW_ALT;
                 cd->clrText = COL_TEXT;
@@ -4134,8 +4224,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                     }
                 } else if (nm->idFrom == IDC_LIST_MONITORED) {
-                    if (col == 2) cd->clrText = COL_CYAN;
-                    else if (col == 4) cd->clrText = COL_ORANGE;
+                    LPARAM meta = cd->nmcd.lItemlParam;
+                    bool isRunning   = (meta & (1LL << 20)) != 0;
+                    bool overThresh  = (meta & (1LL << 21)) != 0;
+                    bool hasCleaned  = (meta & (1LL << 22)) != 0;
+                    if (col == 1)      cd->clrText = isRunning ? COL_TEXT : COL_MUTED;
+                    else if (col == 2) cd->clrText = isRunning ? COL_GREEN_LT : COL_MUTED;
+                    else if (col == 3) cd->clrText = COL_CYAN;
+                    else if (col == 4) cd->clrText = overThresh ? COL_AMBER : COL_BLUE_LT;
+                    else if (col == 5) cd->clrText = COL_ORANGE;
+                    else if (col == 7) cd->clrText = hasCleaned ? COL_GREEN_LT : COL_MUTED;
                 } else if (nm->idFrom == IDC_LIST_EXCLUDED) {
                     if (col == 2) cd->clrText = COL_CYAN;
                     else if (col == 3) cd->clrText = COL_PURPLE;
@@ -4357,12 +4455,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (nm->code == LVN_COLUMNCLICK) {
                 auto* lv = reinterpret_cast<NMLISTVIEW*>(lParam);
                 if (lv->iSubItem == 0) {
-                    g.mon_all_checked = !g.mon_all_checked;
-                    for (size_t i = 0; i < g.cfg.monitored.size(); ++i) {
-                        g.cfg.monitored[i].enabled = g.mon_all_checked;
-                        ListView_SetCheckState(g.listMonitored, static_cast<int>(i), g.mon_all_checked ? TRUE : FALSE);
-                    }
-                    SaveAppConfig(g.cfg);
+                    bool nextSel = !g.mon_all_checked;
+                    SelectAllListView(g.listMonitored, nextSel);
                 }
             } else if (nm->code == LVN_ITEMCHANGED && !g.populating_monitored) {
                 auto* lv = reinterpret_cast<NMLISTVIEW*>(lParam);
@@ -4370,8 +4464,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     UINT oldChk = (lv->uOldState & LVIS_STATEIMAGEMASK);
                     UINT newChk = (lv->uNewState & LVIS_STATEIMAGEMASK);
                     if (oldChk != newChk && newChk != 0) {
-                        g.cfg.monitored[lv->iItem].enabled = (newChk == INDEXTOSTATEIMAGEMASK(2));
-                        SaveAppConfig(g.cfg);
+                        bool isChecked = (newChk == INDEXTOSTATEIMAGEMASK(2));
+                        const auto& r = g.cfg.monitored[lv->iItem];
+                        std::wstring key = NormalizeProcessPathKey(r.exe_path, r.name);
+                        g.populating_monitored = true;
+                        if (isChecked) g.mon_checked_keys.insert(key);
+                        else           g.mon_checked_keys.erase(key);
+                        ListView_SetItemState(g.listMonitored, lv->iItem, isChecked ? LVIS_SELECTED : 0, LVIS_SELECTED);
+                        g.populating_monitored = false;
+                        InvalidateRect(g.listMonitored, nullptr, FALSE);
+                        SetStatusToast(L"Selected " + std::to_wstring(g.mon_checked_keys.size()) + L" monitored process(es).");
                     }
                 }
             } else if (nm->code == LVN_KEYDOWN) {
@@ -4641,7 +4743,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             std::wstring input(nBuf);
             uint32_t mb = static_cast<uint32_t>(std::max(1, _wtoi(tBuf)));
             uint32_t cd = static_cast<uint32_t>(std::max(5, _wtoi(cBuf)));
-            if (!input.empty()) {
+            auto selIdx = GetSelectedMonitoredIndices();
+            if (selIdx.size() > 1) {
+                // v8.9 FIX: Bulk update Threshold & Cooldown for ALL checked/selected monitored processes!
+                for (int idx : selIdx) {
+                    if (idx >= 0 && static_cast<size_t>(idx) < g.cfg.monitored.size()) {
+                        g.cfg.monitored[idx].threshold_mb = mb;
+                        g.cfg.monitored[idx].cooldown_sec = cd;
+                        g.cfg.monitored[idx].enabled = true;
+                    }
+                }
+                SaveAppConfig(g.cfg); PopulateMonitoredList();
+                SetStatusToast(L"Bulk-updated " + std::to_wstring(selIdx.size()) + L" selected monitored process(es): Threshold=" +
+                               std::to_wstring(mb) + L" MB, Cooldown=" + std::to_wstring(cd) + L" s.");
+            } else if (!input.empty()) {
                 std::wstring resolvedPath, resolvedName = ExtractFileNameFromPath(input);
                 if (input.find(L'\\') != std::wstring::npos || input.find(L'/') != std::wstring::npos) {
                     resolvedPath = input;
@@ -4654,7 +4769,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 bool updated = false;
                 for (auto& r : g.cfg.monitored) {
                     if (NormalizeProcessPathKey(r.exe_path, r.name) == key) {
-                        r.threshold_mb = mb; r.cooldown_sec = cd;
+                        r.threshold_mb = mb; r.cooldown_sec = cd; r.enabled = true;
                         if (r.exe_path.empty() && !resolvedPath.empty()) r.exe_path = resolvedPath;
                         updated = true; break;
                     }
@@ -4662,21 +4777,37 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (!updated) g.cfg.monitored.push_back(MonitoredRule{ true, resolvedName, resolvedPath, 0, mb, cd, 0, 0 });
                 SaveAppConfig(g.cfg); PopulateMonitoredList();
                 SetStatusToast(updated ? L"Updated existing Path+Filename Monitored rule (no duplicate created)." : L"Added unique Path+Filename rule to Monitored Auto-Clean.");
+            } else if (selIdx.size() == 1) {
+                int idx = selIdx[0];
+                g.cfg.monitored[idx].threshold_mb = mb;
+                g.cfg.monitored[idx].cooldown_sec = cd;
+                g.cfg.monitored[idx].enabled = true;
+                SaveAppConfig(g.cfg); PopulateMonitoredList();
+                SetStatusToast(L"Updated selected monitored rule: Threshold=" + std::to_wstring(mb) + L" MB, Cooldown=" + std::to_wstring(cd) + L" s.");
             }
         } else if (id == IDC_BTN_MON_SELALL)   SelectAllListView(g.listMonitored, true);
         else if (id == IDC_BTN_MON_CLEAR)      SelectAllListView(g.listMonitored, false);
         else if (id == IDC_BTN_MON_CLEAN_NOW)  { EvaluateMonitoredProcesses(true); PopulateMonitoredList(); }
         else if (id == IDC_BTN_MON_REMOVE) {
-            std::vector<int> sel; int idx = -1;
-            while ((idx = ListView_GetNextItem(g.listMonitored, idx, LVNI_SELECTED)) != -1) sel.push_back(idx);
+            auto sel = GetSelectedMonitoredIndices();
             std::sort(sel.rbegin(), sel.rend());
-            for (int r : sel) if (r >= 0 && static_cast<size_t>(r) < g.cfg.monitored.size()) g.cfg.monitored.erase(g.cfg.monitored.begin() + r);
+            for (int r : sel) {
+                if (r >= 0 && static_cast<size_t>(r) < g.cfg.monitored.size()) {
+                    g.mon_checked_keys.erase(NormalizeProcessPathKey(g.cfg.monitored[r].exe_path, g.cfg.monitored[r].name));
+                    g.cfg.monitored.erase(g.cfg.monitored.begin() + r);
+                }
+            }
             SaveAppConfig(g.cfg); PopulateMonitoredList();
         } else if (id == IDC_BTN_EX_SELALL)    SelectAllListView(g.listExcluded, true);
         else if (id == IDC_BTN_EX_CLEARSEL)    SelectAllListView(g.listExcluded, false);
         else if (id == IDC_BTN_EX_REMOVE) {
-            std::vector<int> sel; int idx = -1;
-            while ((idx = ListView_GetNextItem(g.listExcluded, idx, LVNI_SELECTED)) != -1) sel.push_back(idx);
+            std::vector<int> sel;
+            int cnt = ListView_GetItemCount(g.listExcluded);
+            for (int i = 0; i < cnt && static_cast<size_t>(i) < g.cfg.excluded.size(); ++i) {
+                bool chk = (ListView_GetCheckState(g.listExcluded, i) != 0);
+                bool hlt = (ListView_GetItemState(g.listExcluded, i, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+                if (chk || hlt) sel.push_back(i);
+            }
             std::sort(sel.rbegin(), sel.rend());
             for (int r : sel) if (r >= 0 && static_cast<size_t>(r) < g.cfg.excluded.size()) g.cfg.excluded.erase(g.cfg.excluded.begin() + r);
             SaveAppConfig(g.cfg); PopulateExcludedList();
@@ -4711,7 +4842,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.8", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.9", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -4833,7 +4964,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v8.8 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v8.9 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr

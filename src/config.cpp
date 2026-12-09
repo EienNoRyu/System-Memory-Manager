@@ -93,7 +93,10 @@ AppConfig LoadAppConfig() {
             if (parts.size() < 4) continue;
 
             MonitoredRule r{};
-            r.enabled = (parts[0] == L"1");
+            // v8.9 FIX: Checkboxes in Monitored Auto-Clean are Selection tick marks (not per-row disable switches),
+            // and the master MONITORED RAM CLEAN toggle controls auto-cleaning. Always load rules active so
+            // existing config.ini rules disabled by v8.8's header-click bug resume cleaning immediately!
+            r.enabled = true;
             if (parts.size() >= 5 && (parts[2].find(L'\\') != std::wstring::npos || parts[2].find(L'/') != std::wstring::npos || parts[2].empty())) {
                 r.name         = parts[1];
                 r.exe_path     = parts[2];

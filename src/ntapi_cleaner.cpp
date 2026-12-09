@@ -605,7 +605,36 @@ bool CleanSingleProcess(DWORD pid, int64_t* freed_out) {
 
     HANDLE hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hProc) hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, FALSE, pid);
-    if (!hProc) return false;
+    if (!hProc) {
+        // v8.9 FIX: Memory Compression is a Minimal/PPL kernel process where OpenProcess(PROCESS_SET_QUOTA) fails.
+        // Detect if `pid` is the Compression Store PID and trim it directly via SystemStoreTrimRequest!
+        if (nt.NtQuerySystemInformation && nt.NtSetSystemInformation) {
+            SMM_SM_STORE_COMPRESSION_INFO_V2 info2{};
+            info2.VersionAndSpare = 4;
+            ULONG retLen = 0;
+            SMM_SYSTEM_STORE_INFORMATION qsi{ 1, MemCompressionInfoRequest, &info2, sizeof(info2) };
+            if (nt.NtQuerySystemInformation(SystemStoreInformation, &qsi, sizeof(qsi), &retLen) == SMM_STATUS_SUCCESS &&
+                info2.CompressionPid == pid && info2.WorkingSetSize > 0) {
+                uint64_t wsBefore = static_cast<uint64_t>(info2.WorkingSetSize);
+                SIZE_T pages = (static_cast<SIZE_T>(wsBefore) + 4095) / 4096;
+                SMM_SM_SYSTEM_STORE_TRIM_REQUEST_V2 req2{ 2, 0, pages, nullptr };
+                SMM_SYSTEM_STORE_INFORMATION tsi{ 1, SystemStoreTrimRequest, &req2, sizeof(req2) };
+                NTSTATUS_T st = nt.NtSetSystemInformation(SystemStoreInformation, &tsi, sizeof(tsi));
+                if (st == SMM_STATUS_SUCCESS) {
+                    SMM_SM_STORE_COMPRESSION_INFO_V2 after2{};
+                    after2.VersionAndSpare = 4;
+                    SMM_SYSTEM_STORE_INFORMATION q2{ 1, MemCompressionInfoRequest, &after2, sizeof(after2) };
+                    uint64_t wsAfter = wsBefore;
+                    if (nt.NtQuerySystemInformation(SystemStoreInformation, &q2, sizeof(q2), &retLen) == SMM_STATUS_SUCCESS) {
+                        wsAfter = static_cast<uint64_t>(after2.WorkingSetSize);
+                    }
+                    if (freed_out) *freed_out = static_cast<int64_t>(wsBefore) - static_cast<int64_t>(wsAfter);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     PROCESS_MEMORY_COUNTERS pmc_before{};
     if (freed_out) GetProcessMemoryInfo(hProc, &pmc_before, sizeof(pmc_before));
@@ -1566,16 +1595,15 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                 }
             }
         }
-        // Parallel multi-volume NTFS flush at low I/O priority (THREAD_MODE_BACKGROUND_BEGIN)
-        // so dirty buffers flush 100% without starving foreground reads/page-ins!
+        // v8.9 FIX: Parallel multi-volume NTFS flush at BELOW_NORMAL CPU priority (normal disk I/O priority —
+        // NOT THREAD_MODE_BACKGROUND_BEGIN, which throttled SSD/NVMe flushes to IoPriorityVeryLow and caused 2+s stalls!)
         attempted = static_cast<int>(fixedVols.size());
         std::atomic<int> parFlushed{0};
         std::vector<std::thread> volThreads;
         volThreads.reserve(fixedVols.size());
         for (const auto& vf : fixedVols) {
             volThreads.emplace_back([&, vf]() {
-                bool bgIo = (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0);
-                if (!bgIo) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 bool ok = false;
                 {
                     ScopedThreadAuthority volAuth;
@@ -1584,7 +1612,6 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                 if (!ok) {
                     ok = tryFlushWithFlags(vf.first, vf.second, L"ADMIN", GENERIC_WRITE, FILE_FLAG_BACKUP_SEMANTICS);
                 }
-                if (bgIo) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
                 if (ok) parFlushed.fetch_add(1);
             });
         }
@@ -1735,45 +1762,35 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                     bg_rerun.store(false);
                     auto tBg0 = std::chrono::steady_clock::now();
                     if (ntBg.NtSetSystemInformation) {
-                        // v8.8: Run BG_DRAIN at low CPU + I/O priority (THREAD_MODE_BACKGROUND_BEGIN)
-                        // so 3-pass Modified flush & Combine NEVER cause desktop stutter or disk starvation!
-                        bool bgIo = (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0);
-                        if (!bgIo) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                        // v8.8: Launch CombinePhysicalMemory CONCURRENTLY on its own low-priority Win32 thread
-                        // so it finishes in ~0.6-1.5s instead of waiting 24-28s behind 3x MemoryFlushModifiedList!
-                        HANDLE hCombineTh = nullptr;
+                        // v8.9 FIX: Run CombinePhysicalMemory FIRST at NORMAL CPU priority (zero disk I/O, zero PFN contention
+                        // with MemoryFlushModifiedList!) right after WorkingSet + Standby purge when resident pages are minimal!
                         if (m & REDUCT_COMBINE_MEMORY_LISTS) {
-                            struct CbCtx { HWND hwnd; UINT rMsg; };
-                            auto* cbc = new CbCtx{ hNotif, rMsg };
-                            hCombineTh = CreateThread(nullptr, 0, [](LPVOID cp) -> DWORD {
-                                auto* c = static_cast<CbCtx*>(cp);
-                                HWND hn = c->hwnd; UINT rm = c->rMsg; delete c;
-                                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                                ScopedThreadAuthority cbAuth;
-                                auto& ntCb = GetNtApi();
-                                auto tCb0 = std::chrono::steady_clock::now();
-                                if (hn && rm) PostMessageW(hn, rm, MAKEWPARAM(9, 1), 0);
-                                SMM_MEMORY_COMBINE_INFORMATION_EX cb{};
-                                LogEvent(LogLevel::TRACE, L"BG_DRAIN", L">> TX [Async-Parallel] NtSetSystemInformation(Class=0x82 CombinePhysicalMemory)");
-                                NTSTATUS_T stc = ntCb.NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, &cb, sizeof(cb));
-                                LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"<< RX [Async-Parallel] CombinePhysicalMemory NTSTATUS=" + FormatHexStatus(stc) +
-                                         L" PagesCombined=" + std::to_wstring(cb.PagesCombined) + L" (" + FormatBytes(static_cast<int64_t>(cb.PagesCombined) * 4096LL) + L")");
-                                double cbMs = ElapsedMs(tCb0);
-                                if (hn && rm) PostMessageW(hn, rm, MAKEWPARAM(9, 2), static_cast<LPARAM>(cbMs));
-                                return 0;
-                            }, cbc, 0, nullptr);
-                            if (!hCombineTh) delete cbc;
+                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                            auto tCb0 = std::chrono::steady_clock::now();
+                            bgNotify(9, 1);
+                            SMM_MEMORY_COMBINE_INFORMATION_EX cb{};
+                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L">> TX [Async-Fast] NtSetSystemInformation(Class=0x82 CombinePhysicalMemory)");
+                            NTSTATUS_T stc = ntBg.NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, &cb, sizeof(cb));
+                            double cbMs = ElapsedMs(tCb0);
+                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"<< RX [Async-Fast] CombinePhysicalMemory NTSTATUS=" + FormatHexStatus(stc) +
+                                     L" PagesCombined=" + std::to_wstring(cb.PagesCombined) + L" (" + FormatBytes(static_cast<int64_t>(cb.PagesCombined) * 4096LL) +
+                                     L") elapsed=" + std::to_wstring(static_cast<int>(cbMs)) + L" ms");
+                            bgNotify(9, 2, cbMs);
                         }
+                        // v8.9 FIX: Use THREAD_PRIORITY_BELOW_NORMAL (CPU-only) instead of THREAD_MODE_BACKGROUND_BEGIN!
+                        // THREAD_MODE_BACKGROUND_BEGIN throttled disk I/O to IoPriorityVeryLow, causing MemoryFlushModifiedList
+                        // to hit Windows' 8,000ms flush timeout on every pass (20-28s stalls). With normal disk I/O priority +
+                        // BELOW_NORMAL CPU priority, SSD/NVMe flushes complete at full speed with zero UI stutter!
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                         if (m & REDUCT_MODIFIED_LIST) {
-                            // Adaptive 1-Click Ceiling Drain (up to 3 passes) at low I/O priority:
                             uint64_t prevMod = QueryMemoryStats().modified_bytes;
                             auto tMod0 = std::chrono::steady_clock::now();
                             bgNotify(8, 1);
                             for (int dp = 0; dp < 3; ++dp) {
-                                if (dp > 0) Sleep(120); // Brief yield so foreground I/O drains cleanly
+                                if (dp > 0) Sleep(80);
                                 if (m & REDUCT_COMPRESSION_STORE) {
                                     int cp = 0; SIZE_T cpages = 0; DWORD cpid = 0; NTSTATUS_T cst = 0;
-                                    TrimCompressionStoreQuick(L"BG_DRAIN", 2, 250.0, cp, cpages, cpid, cst);
+                                    TrimCompressionStoreQuick(L"BG_DRAIN", 2, 200.0, cp, cpages, cpid, cst);
                                 }
                                 ULONG c3 = MemoryFlushModifiedList;
                                 LogEvent(LogLevel::TRACE, L"BG_DRAIN", L">> TX [Async Pass " + std::to_wstring(dp + 1) + L"] MemoryFlushModifiedList=3");
@@ -1792,8 +1809,6 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                             }
                             bgNotify(8, 2, ElapsedMs(tMod0));
                         }
-                        if (hCombineTh) { WaitForSingleObject(hCombineTh, 15000); CloseHandle(hCombineTh); }
-                        if (bgIo) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
                     }
                     MemoryStats postBg = QueryMemoryStats();
                     LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"POST-DRAIN SNAPSHOT (" + std::to_wstring(static_cast<int>(ElapsedMs(tBg0))) + L" ms) | " + FormatMemListsTrace(postBg));

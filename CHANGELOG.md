@@ -1,3 +1,25 @@
+# System Memory Manager v8.9 — Changelog (2026-11-29)
+
+## LBBDSA Loop 1 + Loop 2 Verified Fixes
+1. **Fast RAM Clearance & Fast Combine Memory Lists (Zero 20–28s Lockout, Full Depth Preserved):**
+   - Removed `THREAD_MODE_BACKGROUND_BEGIN` (`IoPriorityVeryLow`) from `ModifiedFileCache` volume flushes and `[BG_DRAIN]` (`MemoryFlushModifiedList`), replacing it with `THREAD_PRIORITY_BELOW_NORMAL` (CPU-only below normal, native full SSD/NVMe disk I/O throughput). Eliminates the 8,000 ms kernel flush timeout wall per pass (previously 20.77s) and 2.24s `C:` flush stalls without sacrificing cleaning depth or causing desktop stutter.
+   - Reordered `[BG_DRAIN]` to execute `CombinePhysicalMemory (Class=0x82)` FIRST at `THREAD_PRIORITY_NORMAL` immediately after WorkingSet + Standby purge — before `MemoryFlushModifiedList` starts — eliminating PFN lock contention.
+   - Decoupled UI button lockout from `[BG_DRAIN]`: `Quick Clean RAM` and `Clean Memory` re-enable immediately after foreground completes (~1.5–2.5s), while region progress bars continue updating live in-place.
+   - Fixed region countdown progress bar freezing at `"0.1s left"` when elapsed time exceeded EMA; now displays live elapsed `"X.Xs..."` with smooth pulse animation.
+2. **Monitored Auto-Clean — Active Cleaning Restored (Including `Memory Compression` PPL):**
+   - Decoupled ListView selection checkboxes from `r.enabled` (eliminating the v8.8 bug where clicking the column header silently disabled all 40 monitored rules and logged `"No enabled running monitored processes found to clean."`).
+   - Added automatic `SystemStoreTrimRequest` (`Class=0x6D`) fallback in `CleanSingleProcess` when targeting the `Memory Compression` Minimal/PPL process (PID 4088), so `Memory Compression` now trims and reports real freed MB instead of `0 proc(s), 0 B`.
+   - Added live 1–2s telemetry refresh of Tab 3 (`Monitored Auto-Clean`) while preserving scroll position, checkboxes, and row selection highlights.
+3. **Monitored Auto-Clean — Working Selection, Select All Tick Marks & Bulk Cooldown/Threshold Editing:**
+   - Fixed `SelectAllListView` so `Select All (Ctrl+A)` and `Clear Selection` properly tick/untick checkboxes (`ListView_SetCheckState`) AND sync row selection on both Monitored and Excluded lists.
+   - Upgraded `+ Add / Update` (`IDC_BTN_MON_ADD`) to bulk-apply `Threshold (MB)` and `Cooldown (s)` to ALL checked/selected monitored processes at once.
+   - Updated `Remove Selected (Del)` and `Clean Monitored Now` to honor both checked boxes and highlighted rows.
+4. **Monitored Auto-Clean — `Total RAM Used` (`%` and `Size`) & Exact 8-Column Order:**
+   - Replaced `"Combined RAM"` with `"Total RAM Used"` formatted as `X.XX% (YYY.YY MB)`.
+   - Reordered columns to exact specification: (1) `[x] Process Name` (with process icon), (2) `Instances`, (3) `State` (`Running` / `Not Running`), (4) `Full Path (Path+Filename)`, (5) `Total RAM Used`, (6) `Threshold (MB)`, (7) `Cooldown (s)`, (8) `Times Cleaned`.
+
+---
+
 # System Memory Manager v8.8 — LBBDSA Stability, Zero-Lag, Fast Combine & Tabbed Memory Regions
 
 ## Release Highlights (v8.8)
