@@ -400,7 +400,7 @@ def main():
             (ROOT / "config.ini").write_text(cfg_base, encoding="utf-8")
             subprocess.run([str(ROOT / "SystemMemoryManager.exe"), "--clean"], cwd=str(ROOT), timeout=30)
             ws_a = get_ws_mb(ff_proc.pid)
-            ff_proc.wait(timeout=15)
+            ff_proc.wait(timeout=45)
             sz_kb = out_mp4.stat().st_size // 1024 if out_mp4.exists() else 0
             ret_pct = (100.0 * ws_a / ws_b) if ws_b > 0 else 0.0
             log(f"[LIVE-RECORDER-{mode_lbl.upper()}] {ff_name} (PID {ff_proc.pid}) WS: {ws_b:.1f} MB -> {ws_a:.1f} MB (Retained={ret_pct:.1f}%) | Video={out_mp4.name} ({sz_kb} KB)")
