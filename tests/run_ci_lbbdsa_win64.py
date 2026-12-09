@@ -284,6 +284,18 @@ def main():
         click_client(hwnd, tab_center_x(cw, 7), 128)
         time.sleep(1.4)
         capture_hwnd(hwnd, EVID / "12_tab7_leak_hunter.png")
+        # v9.5.0 Issue #40: Open Kernel Leak Attribution & Treatment Center dialog and capture live screenshot
+        user32.PostMessageW(hwnd, 0x0111, 1819, 0) # WM_COMMAND IDC_BTN_LEAK_DIAG
+        time.sleep(1.0)
+        dlg_hwnd = user32.FindWindowW("SMMLeakDiagClass", None)
+        if dlg_hwnd:
+            capture_hwnd(dlg_hwnd, EVID / "13_tab7_leak_chain_diag.png")
+            snap_v94()
+            log("[GUI-DIAG] Captured 13_tab7_leak_chain_diag.png (Kernel Leak Attribution & Treatment Center): PASS")
+            user32.PostMessageW(dlg_hwnd, 0x0010, 0, 0) # WM_CLOSE
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("Leak Chain Diag dialog (SMMLeakDiagClass) did not open!")
         snap_v94()
 
         # Click "80% Free" preset button (x=304+34=338, y=189+12=201) to trigger Target Free RAM Planner & auto-check aggressors
