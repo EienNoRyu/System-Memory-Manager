@@ -33,6 +33,7 @@ constexpr UINT WM_CLEAN_COMPLETE = WM_APP + 2;
 constexpr UINT WM_BG_DRAIN_DONE   = WM_APP + 3;
 constexpr UINT WM_REGION_PROGRESS = WM_APP + 4;
 constexpr UINT TIMER_CLEAN_COUNTDOWN = 109;
+constexpr UINT TIMER_PERF_60FPS      = 110;
 
 constexpr UINT_PTR TIMER_TELEMETRY    = 1;
 constexpr UINT_PTR TIMER_ANIM         = 2;
@@ -283,6 +284,7 @@ struct AppState {
     int64_t     lifetime_freed_bytes  = 0;
     std::wstring status_toast;
 
+    ULONGLONG perf_last_sample_ms = 0;
     std::deque<double> hist_cpu;
     std::deque<double> hist_kern;
     std::deque<double> hist_phys;
@@ -589,7 +591,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v8.2 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v8.3 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -1478,6 +1480,10 @@ void AddSelectedProcessesToExcluded() {
 
 void SwitchTab(int tab) {
     g.active_tab = tab;
+    if (g.hwnd) {
+        if (tab == 2) SetTimer(g.hwnd, TIMER_PERF_60FPS, 16, nullptr);
+        else          KillTimer(g.hwnd, TIMER_PERF_60FPS);
+    }
     auto sw = [](HWND h, bool show) { if (h) ShowWindow(h, show ? SW_SHOW : SW_HIDE); };
     for (int i = 0; i < NUM_TABS; ++i) InvalidateRect(g.btnTabs[i], nullptr, FALSE);
 
@@ -1833,6 +1839,14 @@ void DrawTopMetricCard(HDC hdc, RECT rc, const std::wstring& leftTitle, COLORREF
     SelectObject(hdc, of);
 }
 
+double GetPerfFlowPhase() {
+    if (g.perf_last_sample_ms == 0) return 0.0;
+    ULONGLONG now = GetTickCount64();
+    double dt = (now >= g.perf_last_sample_ms) ? static_cast<double>(now - g.perf_last_sample_ms) : 0.0;
+    double interval = static_cast<double>(std::clamp(g.cfg.refresh_interval_ms, 100, 10000));
+    return std::clamp(dt / interval, 0.0, 1.0);
+}
+
 void DrawFilledSeries(HDC hdc, RECT plot, const std::deque<double>& ser, COLORREF col, BYTE fillAlpha = 68, double maxVal = 100.0, bool dashed = false) {
     if (ser.size() < 2) return;
     float pw = static_cast<float>(plot.right - plot.left - 4);
@@ -1842,31 +1856,62 @@ void DrawFilledSeries(HDC hdc, RECT plot, const std::deque<double>& ser, COLORRE
 
     Gdiplus::Graphics gfx(hdc);
     gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-
-    std::vector<Gdiplus::PointF> pts;
-    pts.reserve(ser.size() + 2);
     float x0 = static_cast<float>(plot.left + 2);
     float y0 = static_cast<float>(plot.top + 2);
-    for (size_t i = 0; i < ser.size(); ++i) {
-        float x = x0 + pw * static_cast<float>(i) / 59.0f;
-        float ratio = static_cast<float>(std::clamp(ser[i] / maxVal, 0.0, 1.0));
-        float y = y0 + ph - ph * ratio;
-        pts.push_back(Gdiplus::PointF(x, y));
-    }
+    gfx.SetClip(Gdiplus::RectF(x0, y0, pw, ph));
 
+    // C0-continuous 60 FPS sub-tick scroll (GlassWire flowing-wave technique):
+    double phase = GetPerfFlowPhase();
+    constexpr float kVisibleIntervals = 58.0f;
+    float stepX = pw / kVisibleIntervals;
+    size_t n = ser.size();
+
+    auto valToY = [&](double v) -> float {
+        float ratio = static_cast<float>(std::clamp(v / maxVal, 0.0, 1.0));
+        return y0 + ph - ph * ratio;
+    };
+
+    std::vector<Gdiplus::PointF> pts;
+    pts.reserve(n + 2);
+    for (size_t i = 0; i + 1 < n; ++i) {
+        float distFromRight = static_cast<float>((n - 2) - i) + static_cast<float>(phase);
+        float x = x0 + pw - distFromRight * stepX;
+        pts.push_back(Gdiplus::PointF(x, valToY(ser[i])));
+    }
+    double tipVal = ser[n - 2] + (ser[n - 1] - ser[n - 2]) * phase;
+    pts.push_back(Gdiplus::PointF(x0 + pw, valToY(tipVal)));
+    if (pts.size() < 2) return;
+
+    constexpr float kTension = 0.30f;
     if (fillAlpha > 0) {
-        std::vector<Gdiplus::PointF> poly = pts;
-        poly.push_back(Gdiplus::PointF(pts.back().X, y0 + ph));
-        poly.push_back(Gdiplus::PointF(pts.front().X, y0 + ph));
+        Gdiplus::GraphicsPath fillPath;
+        fillPath.AddCurve(pts.data(), static_cast<INT>(pts.size()), kTension);
+        fillPath.AddLine(pts.back().X, pts.back().Y, pts.back().X, y0 + ph);
+        fillPath.AddLine(pts.back().X, y0 + ph, pts.front().X, y0 + ph);
+        fillPath.CloseFigure();
         Gdiplus::LinearGradientBrush grad(
             Gdiplus::PointF(x0, y0), Gdiplus::PointF(x0, y0 + ph),
-            ToGpColor(col, fillAlpha), ToGpColor(col, 8));
-        gfx.FillPolygon(&grad, poly.data(), static_cast<INT>(poly.size()));
+            ToGpColor(col, static_cast<BYTE>(std::min<int>(255, fillAlpha + 22))), ToGpColor(col, 6));
+        gfx.FillPath(&grad, &fillPath);
     }
 
-    Gdiplus::Pen pen(ToGpColor(col, 245), 2.0f);
-    if (dashed) pen.SetDashStyle(Gdiplus::DashStyleDash);
-    gfx.DrawLines(&pen, pts.data(), static_cast<INT>(pts.size()));
+    if (!dashed && pw > 90.0f) {
+        Gdiplus::Pen glowPen(ToGpColor(col, 48), 5.0f);
+        glowPen.SetLineJoin(Gdiplus::LineJoinRound);
+        gfx.DrawCurve(&glowPen, pts.data(), static_cast<INT>(pts.size()), kTension);
+    }
+    Gdiplus::Pen corePen(ToGpColor(col, 248), pw > 90.0f ? 2.0f : 1.4f);
+    corePen.SetLineJoin(Gdiplus::LineJoinRound);
+    if (dashed) corePen.SetDashStyle(Gdiplus::DashStyleDash);
+    gfx.DrawCurve(&corePen, pts.data(), static_cast<INT>(pts.size()), kTension);
+
+    if (!dashed && pw > 140.0f) {
+        const auto& tip = pts.back();
+        Gdiplus::SolidBrush halo(ToGpColor(col, 72));
+        Gdiplus::SolidBrush dot(ToGpColor(col, 255));
+        gfx.FillEllipse(&halo, tip.X - 5.0f, tip.Y - 5.0f, 10.0f, 10.0f);
+        gfx.FillEllipse(&dot,  tip.X - 2.5f, tip.Y - 2.5f, 5.0f,  5.0f);
+    }
 }
 
 double ComputeNiceRateScale(const std::deque<double>& s1, const std::deque<double>& s2) {
@@ -1986,14 +2031,7 @@ void DrawTab0LiveMemoryLists(HDC hdc, RECT box) {
 void DrawPerfSparkline(HDC hdc, RECT r, const std::deque<double>& data, COLORREF col) {
     DrawRoundBox(hdc, r, COL_ROOT, COL_BORDER, 4, 1);
     if (data.size() < 2) return;
-    HPEN hP = CreatePen(PS_SOLID, 1, col); HGDIOBJ op = SelectObject(hdc, hP);
-    int w = r.right - r.left - 2, h = r.bottom - r.top - 2;
-    for (size_t i = 0; i < data.size(); ++i) {
-        int x = r.left + 1 + static_cast<int>(w * static_cast<double>(i) / 59.0);
-        int y = r.bottom - 1 - static_cast<int>(h * (std::clamp(data[i], 0.0, 100.0) / 100.0));
-        if (i == 0) MoveToEx(hdc, x, y, nullptr); else LineTo(hdc, x, y);
-    }
-    SelectObject(hdc, op); DeleteObject(hP);
+    DrawFilledSeries(hdc, r, data, col, 48, 100.0, false);
 }
 
 void DrawPerformanceTab(HDC hdc, RECT client) {
@@ -2166,7 +2204,16 @@ void DrawPerformanceTab(HDC hdc, RECT client) {
         HPEN hGrid = CreatePen(PS_SOLID, 1, RGB(28, 35, 46));
         HGDIOBJ op = SelectObject(hdc, hGrid);
         for (int i = 1; i < 5; ++i) { int gy = plot.top + (plot.bottom - plot.top) * i / 5; MoveToEx(hdc, plot.left + 1, gy, nullptr); LineTo(hdc, plot.right - 1, gy); }
-        for (int i = 1; i < 6; ++i) { int gx = plot.left + (plot.right - plot.left) * i / 6; MoveToEx(hdc, gx, plot.top + 1, nullptr); LineTo(hdc, gx, plot.bottom - 1); }
+        {
+            double ph = GetPerfFlowPhase();
+            int gw = plot.right - plot.left;
+            double stepG = static_cast<double>(gw) / 6.0;
+            int shiftPx = static_cast<int>(ph * (static_cast<double>(gw) / 58.0));
+            for (int i = 1; i <= 6; ++i) {
+                int gx = plot.left + static_cast<int>(stepG * i) - shiftPx;
+                if (gx > plot.left + 2 && gx < plot.right - 2) { MoveToEx(hdc, gx, plot.top + 1, nullptr); LineTo(hdc, gx, plot.bottom - 1); }
+            }
+        }
         SelectObject(hdc, op); DeleteObject(hGrid);
 
         const std::deque<double>* pRecv = &g.hw.net_hist_recv_bps;
@@ -2187,7 +2234,16 @@ void DrawPerformanceTab(HDC hdc, RECT client) {
         HPEN hGrid = CreatePen(PS_SOLID, 1, RGB(28, 35, 46));
         HGDIOBJ op = SelectObject(hdc, hGrid);
         for (int i = 1; i < 5; ++i) { int gy = plot.top + (plot.bottom - plot.top) * i / 5; MoveToEx(hdc, plot.left + 1, gy, nullptr); LineTo(hdc, plot.right - 1, gy); }
-        for (int i = 1; i < 6; ++i) { int gx = plot.left + (plot.right - plot.left) * i / 6; MoveToEx(hdc, gx, plot.top + 1, nullptr); LineTo(hdc, gx, plot.bottom - 1); }
+        {
+            double ph = GetPerfFlowPhase();
+            int gw = plot.right - plot.left;
+            double stepG = static_cast<double>(gw) / 6.0;
+            int shiftPx = static_cast<int>(ph * (static_cast<double>(gw) / 58.0));
+            for (int i = 1; i <= 6; ++i) {
+                int gx = plot.left + static_cast<int>(stepG * i) - shiftPx;
+                if (gx > plot.left + 2 && gx < plot.right - 2) { MoveToEx(hdc, gx, plot.top + 1, nullptr); LineTo(hdc, gx, plot.bottom - 1); }
+            }
+        }
         SelectObject(hdc, op); DeleteObject(hGrid);
 
         const std::deque<double>* pSer = activeItem.series;
@@ -2402,7 +2458,7 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v8.2", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v8.3", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -3314,7 +3370,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         SortProcessesByColumn();
         UpdateTabLabels();
         RebuildVisibleProcRows();
-        g.hist_cpu.push_back(g.stats.cpu_pct);
+        g.perf_last_sample_ms = GetTickCount64(); g.hist_cpu.push_back(g.stats.cpu_pct);
         g.hist_kern.push_back(g.stats.cpu_kernel_pct);
         g.hist_phys.push_back(g.stats.phys_pct);
         g.hist_disk.push_back(g.hw.disk_active_pct);
@@ -3420,7 +3476,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         } else if (wParam == TIMER_TELEMETRY) {
             g.stats = QueryMemoryStats();
             g.hw    = QueryHardwareTelemetry();
-            g.hist_cpu.push_back(g.stats.cpu_pct);
+            g.perf_last_sample_ms = GetTickCount64(); g.hist_cpu.push_back(g.stats.cpu_pct);
             g.hist_kern.push_back(g.stats.cpu_kernel_pct);
             g.hist_phys.push_back(g.stats.phys_pct);
             g.hist_disk.push_back(g.hw.disk_active_pct);
@@ -3474,6 +3530,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (!g.clean_ui_active) {
                 KillTimer(hwnd, TIMER_CLEAN_COUNTDOWN);
             }
+        } else if (wParam == TIMER_PERF_60FPS) {
+            if (g.active_tab == 2 && IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+                RECT rc{}; GetClientRect(hwnd, &rc);
+                RECT pa{ 14, 154, rc.right - 14, rc.bottom - 28 };
+                InvalidateRect(hwnd, &pa, FALSE);
+            }
         }
         return 0;
 
@@ -3516,7 +3578,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v8.2", msgB);
+                UpdateTrayIcon(L"System Memory Manager v8.3", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -4150,7 +4212,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.2", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.3", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -4257,7 +4319,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v8.2 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v8.3 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr

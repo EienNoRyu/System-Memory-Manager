@@ -1,3 +1,6 @@
+## v8.3 — 60 FPS GlassWire-Style Flowing Spline Performance Graphs
+- **True 60 FPS Continuous Sub-Tick Flow (`TIMER_PERF_60FPS`, 16 ms)**: Replaced tick-jumping straight polylines in Tab 2 (`Performance`) with C0-continuous sub-tick scrolling Cardinal Splines (`AddCurve`, tension `0.30`) across all views (CPU Overall, 16-Core Logical Grid, Memory, Disk R/W, Network Send/Recv, GPU 4-Engine Grid, Kernel/Pagefile, and all 6 sidebar sparklines), complete with soft neon glow strokes, vertical gradient fills, glowing live right-edge beacon dots, and scrolling gridlines (0% idle CPU when not on Tab 2).
+
 ## v8.2 — Chronological Top-to-Bottom Memory Region Execution Ordering
 - **Sequential Waterfall Ordering (1 -> 10)**: Reordered the 10 Parent Memory Region rows, live fill meters, EMA timers, and `WM_REGION_PROGRESS` notifications to match the exact execution pipeline order (`1. Compression store` -> `2. System file cache` -> `3. Registry cache` -> `4. Working set` -> `5. Modified file cache` -> `6. Standby list (0-7)` -> `7. Standby P0` -> `8. Virtual RAM` -> `9. Modified page list` -> `10. Combine memory lists`), so progress bars cascade smoothly top-to-bottom from start to finish.
 
