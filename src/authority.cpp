@@ -160,6 +160,7 @@ AuthorityStatus ActivateAbsoluteAuthority() {
         g_hSystemToken = DuplicateImpersonationTokenFromPid(sysPid);
         if (g_hSystemToken) {
             st.has_system_token = true;
+            // Briefly impersonate SYSTEM strictly to open/duplicate TrustedInstaller's token
             ImpersonateLoggedOnUser(g_hSystemToken);
             EnableAllPrivileges(true);
         }
@@ -170,10 +171,13 @@ AuthorityStatus ActivateAbsoluteAuthority() {
             g_hTrustedInstallerToken = DuplicateImpersonationTokenFromPid(tiPid);
             if (g_hTrustedInstallerToken) {
                 st.has_trusted_installer = true;
-                SetThreadToken(nullptr, g_hTrustedInstallerToken);
-                EnableAllPrivileges(true);
             }
         }
+        // v8.8 CRITICAL FIX: Always revert the calling (GUI) thread back to the normal Admin token!
+        // Keeping TrustedInstaller impersonation active on the Win32 GUI/DWM/Shell message loop thread
+        // causes DWM/Shell_NotifyIconW/Explorer RPC deadlocks and wrong file ACLs.
+        // Worker threads & kernel APIs acquire TI on-demand via ScopedThreadAuthority and revert immediately.
+        RevertToSelf();
     }
 
     st.absolute_mode_active = (st.has_trusted_installer || st.has_system_token || st.is_admin);

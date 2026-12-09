@@ -77,8 +77,11 @@ constexpr int IDC_BTN_PRESET_PF   = 1223;
 constexpr int IDC_BTN_PRESET_NONE = 1224;
 constexpr int IDC_BTN_RUN_CLEAN   = 1225;
 constexpr int IDC_EDIT_REPORT     = 1226;
-constexpr int IDC_BTN_PURGE_P0    = 1227;
-constexpr int IDC_BTN_PURGE_SBALL = 1228;
+constexpr int IDC_BTN_PURGE_P0      = 1227;
+constexpr int IDC_BTN_PURGE_SBALL   = 1228;
+constexpr int IDC_BTN_REGTAB_ALL    = 1230;
+constexpr int IDC_BTN_REGTAB_MON    = 1231;
+constexpr int IDC_BTN_REGTAB_AUTO   = 1232;
 
 // Tab 1: Process Monitor
 constexpr int IDC_EDIT_PROC_SEARCH  = 1301;
@@ -90,10 +93,10 @@ constexpr int IDC_BTN_PROC_CLEAN    = 1306;
 constexpr int IDC_BTN_PROC_MONITOR  = 1307;
 constexpr int IDC_BTN_PROC_EXCLUDE  = 1308;
 constexpr int IDC_BTN_PROC_KILL     = 1309;
-constexpr int IDC_BTN_PROC_RESTART  = 1312;
 constexpr int IDC_LIST_PROCESSES    = 1310;
 constexpr int IDC_BTN_PROC_EXPORT   = 1311;
 constexpr int IDC_BTN_PROC_SNAPDIFF = 1312;
+constexpr int IDC_BTN_PROC_RESTART  = 1313;
 
 // Tab 2: Performance CPU toggles
 constexpr int IDC_BTN_PERF_OVERALL  = 1350;
@@ -240,6 +243,7 @@ struct AppState {
     HardwareTelemetry hw{};
 
     int   active_tab           = 0;
+    int   active_region_tab    = 0; // 0=All, 1=Monitored Process, 2=Auto-clean
     int   active_perf          = 0;
     int   active_net_adapter   = -1;
     DWORD active_net_ifindex   = 0;
@@ -264,6 +268,9 @@ struct AppState {
     int   proc_refresh_tick    = 0;
     int   last_layout_w        = 0;
     uint64_t last_autoclean_ms = 0;
+    uint64_t last_threshold_clean_ms = 0;
+    uint64_t last_proc_enum_ms = 0;
+    bool  populating_monitored = false;
     bool  log_auto_scroll      = true;
     int   auto_clean_countdown = 300;
     bool  mon_all_checked      = true;
@@ -309,6 +316,7 @@ struct AppState {
     HWND chkAutoClean  = nullptr;
 
     // Tab 0
+    HWND btnRegTabs[3]  = {}; // 0=All, 1=Monitored Process, 2=Auto-clean
     HWND chkRegions[10] = {};
     HWND chkEmptyAll    = nullptr;
     HWND btnPresetAll   = nullptr;
@@ -533,14 +541,29 @@ int CountCheckedRegions(uint32_t mask) {
     return n;
 }
 
+uint32_t& ActiveRegionMask() {
+    if (g.active_region_tab == 1) return g.cfg.mask_monitored;
+    if (g.active_region_tab == 2) return g.cfg.mask_autoclean;
+    return g.cfg.mask;
+}
+
 void UpdateCleanButtonLabels() {
-    int n = CountCheckedRegions(g.cfg.mask);
+    int nAll  = CountCheckedRegions(g.cfg.mask);
+    int nMon  = CountCheckedRegions(g.cfg.mask_monitored);
+    int nAuto = CountCheckedRegions(g.cfg.mask_autoclean);
+    uint32_t curMask = ActiveRegionMask();
+    int nCur = CountCheckedRegions(curMask);
+    const wchar_t* tabLbl = (g.active_region_tab == 1) ? L"Monitored Process"
+                          : ((g.active_region_tab == 2) ? L"Auto-clean" : L"All");
     std::wostringstream q, b;
-    q << L"Quick Clean RAM (" << n << L"/10 Regions)";
-    b << L"Clean Memory - Execute " << n << L"/10 Checked Parent Regions (Mask 0x"
-      << std::uppercase << std::hex << g.cfg.mask << std::dec << L")";
+    q << L"Quick Clean RAM (" << nAll << L"/10 Regions)";
+    b << L"Clean Memory [" << tabLbl << L"] - Execute " << nCur << L"/10 Regions (Mask 0x"
+      << std::uppercase << std::hex << curMask << std::dec << L")";
     if (g.btnQuickClean) { SetWindowTextW(g.btnQuickClean, q.str().c_str()); InvalidateRect(g.btnQuickClean, nullptr, FALSE); }
     if (g.btnRunClean)   { SetWindowTextW(g.btnRunClean,   b.str().c_str()); InvalidateRect(g.btnRunClean,   nullptr, FALSE); }
+    if (g.btnRegTabs[0]) { SetWindowTextW(g.btnRegTabs[0], (L"All (" + std::to_wstring(nAll) + L"/10)").c_str()); InvalidateRect(g.btnRegTabs[0], nullptr, FALSE); }
+    if (g.btnRegTabs[1]) { SetWindowTextW(g.btnRegTabs[1], (L"Monitored Process (" + std::to_wstring(nMon) + L"/10)").c_str()); InvalidateRect(g.btnRegTabs[1], nullptr, FALSE); }
+    if (g.btnRegTabs[2]) { SetWindowTextW(g.btnRegTabs[2], (L"Auto-clean (" + std::to_wstring(nAuto) + L"/10)").c_str()); InvalidateRect(g.btnRegTabs[2], nullptr, FALSE); }
 }
 
 void UpdateTabLabels() {
@@ -602,7 +625,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v8.7 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v8.8 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -620,23 +643,25 @@ void SyncGlobalHotkey(HWND hwnd) {
     if (g.cfg.global_hotkey_enabled) RegisterHotKey(hwnd, HOTKEY_QUICK_CLEAN, MOD_CONTROL, VK_F1);
 }
 
+void HideIpPopupIfVisible() {
+    if (g.hwnd) KillTimer(g.hwnd, TIMER_IP_HOVER);
+    g.ip_hover_tracking = false;
+    if (g.ip_popup_visible && g.hwndIpPopup) {
+        ShowWindow(g.hwndIpPopup, SW_HIDE);
+        g.ip_popup_visible = false;
+    }
+}
+
 void ToggleWindowShowHide(HWND hwnd) {
     if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+        HideIpPopupIfVisible();
         ShowWindow(hwnd, SW_HIDE);
         LogEvent(LogLevel::TRACE, L"GUI", L"Window hidden to System Tray.");
     } else {
-        HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
-        using PFN_DwmSet = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-        auto fnDwm = dwm ? reinterpret_cast<PFN_DwmSet>(GetProcAddress(dwm, "DwmSetWindowAttribute")) : nullptr;
-        BOOL cloak = TRUE;
-        if (fnDwm) fnDwm(hwnd, 13 /*DWMWA_CLOAK*/, &cloak, sizeof(cloak));
         ShowWindow(hwnd, g.cfg.win_maximized ? SW_SHOWMAXIMIZED : SW_RESTORE);
-        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN | RDW_ERASE);
-        cloak = FALSE;
-        if (fnDwm) fnDwm(hwnd, 13 /*DWMWA_CLOAK*/, &cloak, sizeof(cloak));
-        if (dwm) FreeLibrary(dwm);
+        InvalidateRect(hwnd, nullptr, FALSE);
         SetForegroundWindow(hwnd);
-        LogEvent(LogLevel::TRACE, L"GUI", L"Window restored from System Tray (DWM-cloaked dark paint).");
+        LogEvent(LogLevel::TRACE, L"GUI", L"Window restored from System Tray.");
     }
 }
 
@@ -672,7 +697,7 @@ void StartAsyncClean(uint32_t mask, const std::wstring& source, bool is_manual) 
     if (!g.cleaning.compare_exchange_strong(expected, true)) return;
     g.last_clean_was_manual = is_manual;
 
-    bool expectsBgDrain = (g.cfg.fast_1s_mode && (mask & REDUCT_VIRTUAL_RAM) &&
+    bool expectsBgDrain = (g.cfg.fast_1s_mode &&
                            ((mask & REDUCT_MODIFIED_LIST) || (mask & REDUCT_COMBINE_MEMORY_LISTS)));
     g.clean_ui_active   = true;
     g.bg_drain_active   = expectsBgDrain;
@@ -1092,6 +1117,7 @@ void ApplyRefreshTimer(HWND hwnd) {
 void PopulateProcessList() {
     if (!g.listProcs) return;
     g.processes = EnumerateProcessesHierarchical();
+    g.last_proc_enum_ms = GetTickCount64();
     SortProcessesByColumn();
     UpdateTabLabels();
     RebuildVisibleProcRows();
@@ -1237,6 +1263,7 @@ void HandleSnapshotDiff(HWND hwnd) {
 
 void PopulateMonitoredList() {
     if (!g.listMonitored) return;
+    g.populating_monitored = true;
     SendMessageW(g.listMonitored, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(g.listMonitored);
     for (size_t i = 0; i < g.cfg.monitored.size(); ++i) {
@@ -1274,6 +1301,7 @@ void PopulateMonitoredList() {
         ListView_SetItemText(g.listMonitored, static_cast<int>(i), 6, const_cast<LPWSTR>(s5.c_str()));
     }
     SendMessageW(g.listMonitored, WM_SETREDRAW, TRUE, 0);
+    g.populating_monitored = false;
     UpdateTabLabels();
 }
 
@@ -1345,29 +1373,85 @@ void RefreshFilteredLogs() {
     }
 }
 
-void EvaluateMonitoredProcesses() {
-    if (g.cfg.monitored.empty()) return;
-    auto procs = EnumerateProcessesHierarchical();
+void SetStatusToast(const std::wstring& msg);
+
+void EvaluateMonitoredProcesses(bool force_now = false) {
+    if (g.cfg.monitored.empty()) {
+        if (force_now) SetStatusToast(L"No monitored processes configured.");
+        return;
+    }
     uint64_t now = GetTickCount64();
-    bool any_cleaned = false;
+    // Reuse fresh process snapshot if enumerated within last 2 seconds (prevents UI lag!)
+    if (force_now || g.processes.empty() || (now - g.last_proc_enum_ms) >= 2000ULL) {
+        g.processes = EnumerateProcessesHierarchical();
+        g.last_proc_enum_ms = now;
+    }
+    uint32_t monMask = g.cfg.mask_monitored;
+    if (monMask == 0) {
+        if (force_now) SetStatusToast(L"Monitored Process tab has 0/10 regions checked.");
+        return;
+    }
+    bool any_triggered = false;
+    int total_procs_cleaned = 0;
+    int64_t total_freed = 0;
     for (auto& r : g.cfg.monitored) {
         if (!r.enabled) continue;
-        if (r.last_clean_ms != 0 && (now - r.last_clean_ms) < (static_cast<uint64_t>(r.cooldown_sec) * 1000ULL)) continue;
+        if (!force_now && r.last_clean_ms != 0 && (now - r.last_clean_ms) < (static_cast<uint64_t>(r.cooldown_sec) * 1000ULL)) continue;
         uint64_t limit_bytes = static_cast<uint64_t>(r.threshold_mb) * 1024ULL * 1024ULL;
-        for (const auto& p : procs) {
-            bool match = ProcessMatchesPathRule(p, r.exe_path, r.name);
-            if (match && p.working_set > limit_bytes) {
-                int64_t freed = 0;
-                if (CleanSingleProcess(p.pid, &freed)) {
-                    r.times_cleaned++; r.last_clean_ms = now; any_cleaned = true;
-                    AppendLog(L"[Monitored Auto-Clean] Isolated clean PID=" + std::to_wstring(p.pid) +
-                              L" (" + p.name + L") exceeded " + std::to_wstring(r.threshold_mb) +
-                              L" MB -> freed " + FormatBytes(freed));
+        // Sum Combined Working Set across ALL running instances of this rule (matches UI "Combined RAM" column!)
+        std::vector<std::pair<DWORD, std::wstring>> matchedPids;
+        uint64_t combinedWs = 0;
+        for (const auto& p : g.processes) {
+            if (ProcessMatchesPathRule(p, r.exe_path, r.name)) {
+                combinedWs += p.working_set;
+                matchedPids.push_back({ p.pid, p.name });
+            }
+        }
+        if (matchedPids.empty()) continue;
+        if (!force_now && combinedWs < limit_bytes) continue;
+        int64_t ruleFreed = 0;
+        int ruleOk = 0;
+        if (monMask & REDUCT_WORKING_SET) {
+            for (const auto& mp : matchedPids) {
+                int64_t f = 0;
+                if (CleanSingleProcess(mp.first, &f)) {
+                    ruleFreed += f;
+                    ruleOk++;
                 }
             }
         }
+        if (ruleOk > 0 || (monMask & ~REDUCT_WORKING_SET) != 0) {
+            r.times_cleaned++;
+            r.last_clean_ms = now;
+            any_triggered = true;
+            total_procs_cleaned += ruleOk;
+            total_freed += ruleFreed;
+            AppendLog(L"[Monitored Auto-Clean] Cleaned " + r.name + L" (" + std::to_wstring(matchedPids.size()) +
+                      L" inst, CombinedWS=" + FormatBytes(static_cast<int64_t>(combinedWs)) +
+                      L", Thresh=" + std::to_wstring(r.threshold_mb) + L" MB, Mask=0x" +
+                      ([&]{ std::wostringstream s; s << std::hex << std::uppercase << monMask; return s.str(); })() +
+                      L") -> trimmed " + std::to_wstring(ruleOk) + L" proc(s), freed " + FormatBytes(ruleFreed));
+        }
     }
-    if (any_cleaned && g.active_tab == 3) { g.processes = std::move(procs); PopulateMonitoredList(); }
+    // If additional system regions (beyond Working Set) are checked in the "Monitored Process" tab, execute them too!
+    uint32_t extraRegions = monMask & ~REDUCT_WORKING_SET;
+    if (any_triggered && extraRegions != 0 && !g.cleaning.load()) {
+        StartAsyncClean(extraRegions, L"Monitored Process Regions", force_now);
+    }
+    if (any_triggered) {
+        if (total_freed > 0) g.lifetime_freed_bytes += total_freed;
+        if (g.active_tab == 3) {
+            g.processes = EnumerateProcessesHierarchical();
+            g.last_proc_enum_ms = GetTickCount64();
+            PopulateMonitoredList();
+        }
+        if (force_now) {
+            SetStatusToast(L"Monitored Clean complete: trimmed " + std::to_wstring(total_procs_cleaned) +
+                           L" process(es), freed " + FormatBytes(total_freed) + L".");
+        }
+    } else if (force_now) {
+        SetStatusToast(L"No enabled running monitored processes found to clean.");
+    }
 }
 
 std::vector<DWORD> GetSelectedPids(HWND lv) {
@@ -1530,6 +1614,7 @@ void SwitchTab(int tab) {
     auto sw = [](HWND h, bool show) { if (h) ShowWindow(h, show ? SW_SHOW : SW_HIDE); };
     for (int i = 0; i < NUM_TABS; ++i) InvalidateRect(g.btnTabs[i], nullptr, FALSE);
 
+    for (int i = 0; i < 3; ++i)  sw(g.btnRegTabs[i], tab == 0);
     for (int i = 0; i < 10; ++i) sw(g.chkRegions[i], tab == 0);
     sw(g.chkEmptyAll, tab == 0); sw(g.btnPresetAll, tab == 0); sw(g.btnPresetBal, tab == 0);
     sw(g.btnPresetGame, tab == 0); sw(g.btnPresetPf, tab == 0); sw(g.btnPresetNone, tab == 0);
@@ -1644,10 +1729,10 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
         std::wstring leftText, tagText, apiText; COLORREF tagCol = COL_GREEN_LT;
         if (id >= IDC_CHK_REG_BASE && id < IDC_CHK_REG_BASE + 10) {
             int idx = id - IDC_CHK_REG_BASE;
-            checked = (g.cfg.mask & kRegions[idx].mask) != 0;
+            checked = (ActiveRegionMask() & kRegions[idx].mask) != 0;
             leftText = kRegions[idx].label; tagText = kRegions[idx].tag;
             apiText  = kRegions[idx].api;   tagCol  = kRegions[idx].tag_col;
-        } else if (id == IDC_CHK_EMPTY_ALL)     { checked = (g.cfg.mask == REDUCT_MASK_ALL); leftText = L"Empty all (Select / Execute All 10 Regions)"; tagText = L"[Master Toggle]"; apiText = L"0x3FF | Full 10-Stage Pipeline"; }
+        } else if (id == IDC_CHK_EMPTY_ALL)     { checked = (ActiveRegionMask() == REDUCT_MASK_ALL); leftText = L"Empty all (Select / Execute All 10 Regions)"; tagText = L"[Master Toggle]"; apiText = L"0x3FF | Full 10-Stage Pipeline"; }
         else if (id == IDC_CHK_AUTOCLEAN)       { checked = g.cfg.auto_clean_enabled;    leftText = L"Auto-Clean"; }
         else if (id == IDC_CHK_PERF_KERNEL)     { checked = g.perf_show_kernel;          leftText = L"Show Kernel Times"; }
         else if (id == IDC_CHK_LOG_AUTOSCR)     { checked = g.log_auto_scroll;           leftText = L"Auto-Scroll"; }
@@ -1771,7 +1856,8 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
                         id == IDC_BTN_PRESET_ALL || id == IDC_BTN_PRESET_BAL || id == IDC_BTN_PRESET_GAME ||
                         id == IDC_BTN_PRESET_PF || id == IDC_BTN_PRESET_NONE || id == IDC_BTN_RUN_CLEAN ||
                         id == IDC_BTN_MON_SELALL || id == IDC_BTN_MON_CLEAR || id == IDC_BTN_MON_REMOVE || id == IDC_BTN_MON_CLEAN_NOW ||
-                        id == IDC_BTN_PURGE_P0 || id == IDC_BTN_PURGE_SBALL);
+                        id == IDC_BTN_PURGE_P0 || id == IDC_BTN_PURGE_SBALL ||
+                        id == IDC_BTN_REGTAB_ALL || id == IDC_BTN_REGTAB_MON || id == IDC_BTN_REGTAB_AUTO);
         HBRUSH hBg = CreateSolidBrush(inPanel ? COL_PANEL : COL_ROOT);
         FillRect(mem, &lr, hBg); DeleteObject(hBg);
 
@@ -1779,6 +1865,13 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
         if (id >= IDC_TAB_BASE && id < IDC_TAB_BASE + NUM_TABS) {
             bool active = (id - IDC_TAB_BASE) == g.active_tab;
             fill = active ? COL_BLUE : COL_CARD; border = active ? COL_BLUE_LT : COL_BORDER; fg = active ? RGB(255,255,255) : COL_MUTED;
+        } else if (id >= IDC_BTN_REGTAB_ALL && id <= IDC_BTN_REGTAB_AUTO) {
+            int rtab = id - IDC_BTN_REGTAB_ALL;
+            bool active = (rtab == g.active_region_tab);
+            if (rtab == 0)      { fill = active ? COL_BLUE  : COL_CARD; border = active ? COL_BLUE_LT  : COL_BORDER; }
+            else if (rtab == 1) { fill = active ? RGB(150, 96, 16) : COL_CARD; border = active ? COL_AMBER : COL_BORDER; }
+            else                { fill = active ? RGB(20, 110, 62) : COL_CARD; border = active ? COL_GREEN_LT : COL_BORDER; }
+            fg = active ? RGB(255,255,255) : COL_MUTED;
         } else if (id == IDC_BTN_PERF_OVERALL) {
             bool active = !g.perf_logical_grid;
             fill = active ? COL_BLUE : COL_BTN; border = active ? COL_BLUE_LT : COL_BORDER; fg = RGB(255,255,255);
@@ -1800,7 +1893,7 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
         DrawRoundBox(mem, lr, fill, border, 6, 1);
         wchar_t caption[160] = {}; GetWindowTextW(dis->hwndItem, caption, 159);
         SetBkMode(mem, TRANSPARENT);
-        HGDIOBJ of = SelectObject(mem, (id == IDC_BTN_QUICK_CLEAN || id == IDC_BTN_RUN_CLEAN || (id >= IDC_TAB_BASE && id < IDC_TAB_BASE + NUM_TABS)) ? g.hFontBold : g.hFontNorm);
+        HGDIOBJ of = SelectObject(mem, (id == IDC_BTN_QUICK_CLEAN || id == IDC_BTN_RUN_CLEAN || (id >= IDC_TAB_BASE && id < IDC_TAB_BASE + NUM_TABS) || (id >= IDC_BTN_REGTAB_ALL && id <= IDC_BTN_REGTAB_AUTO)) ? g.hFontBold : g.hFontNorm);
         SetTextColor(mem, fg);
         bool isMonBtn     = (id == IDC_TAB_BASE + 3 || id == IDC_BTN_PROC_MONITOR || id == IDC_BTN_MON_CLEAN_NOW);
         bool isExclBtn    = (id == IDC_TAB_BASE + 4 || id == IDC_BTN_PROC_EXCLUDE);
@@ -2668,7 +2761,7 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v8.7", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v8.8", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -2705,12 +2798,17 @@ void PaintWindow(HWND hwnd) {
     if (g.active_tab == 0) {
         int leftW = 468;
         DrawTab0LiveMemoryLists(mem, RECT{ 14, 154, 14 + leftW, rc.bottom - 28 });
-        RECT rSel{ 14 + leftW + 12, 154, rc.right - 14, 526 };
+        RECT rSel{ 14 + leftW + 12, 154, rc.right - 14, 540 };
         DrawRoundBox(mem, rSel, COL_PANEL, COL_BORDER, 8, 1);
         of = SelectObject(mem, g.hFontBold); SetTextColor(mem, COL_BLUE_LT);
         RECT rSelT{ rSel.left + 12, rSel.top + 8, rSel.right - 12, rSel.top + 26 };
-        DrawTextW(mem, L"Parent Memory Regions Selector (Followed Strictly by Manual, Quick + Auto Clean)", -1, &rSelT, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-        RECT rRep{ 14 + leftW + 12, 534, rc.right - 14, rc.bottom - 28 };
+        const wchar_t* regHdr = (g.active_region_tab == 1)
+            ? L"Memory Region Selector — Monitored Process Cleaning Areas"
+            : ((g.active_region_tab == 2)
+               ? L"Memory Region Selector — Auto-clean (Periodic & Threshold) Areas"
+               : L"Memory Region Selector — All (Manual, Quick Clean, Hotkey & Tray) Areas");
+        DrawTextW(mem, regHdr, -1, &rSelT, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+        RECT rRep{ 14 + leftW + 12, 548, rc.right - 14, rc.bottom - 28 };
         DrawRoundBox(mem, rRep, COL_PANEL, COL_BORDER, 8, 1);
         RECT rRepT{ rRep.left + 12, rRep.top + 6, rRep.right - 12, rRep.top + 24 };
         DrawTextW(mem, L"Last Memory Cleaning Execution Report", -1, &rRepT, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
@@ -3233,18 +3331,22 @@ void LayoutControls(HWND hwnd) {
     int tabWidths[NUM_TABS] = { 182, 156, 108, 208, 204, 84, 142 };
     for (int i = 0; i < NUM_TABS; ++i) { place(g.btnTabs[i], tabX, 112, tabWidths[i], 32); tabX += tabWidths[i] + 6; }
 
-    // Tab 0
-    int rx = 506, rw = std::max(540, w - rx - 24), pw = (rw - 24) / 5;
-    place(g.btnPresetAll,  rx,               186, pw, 26);
-    place(g.btnPresetBal,  rx + (pw + 6),    186, pw, 26);
-    place(g.btnPresetGame, rx + 2*(pw + 6),  186, pw, 26);
-    place(g.btnPresetPf,   rx + 3*(pw + 6),  186, pw, 26);
-    place(g.btnPresetNone, rx + 4*(pw + 6),  186, pw, 26);
-    int cy = 220;
-    for (int i = 0; i < 10; ++i) place(g.chkRegions[i], rx, cy + i * 23, rw, 22);
-    place(g.chkEmptyAll, rx, cy + 10 * 23, rw, 22);
-    place(g.btnRunClean, rx, cy + 11 * 23 + 8, rw, 34);
-    place(g.editReport,    rx,  560, rw, std::max(80, h - 596));
+    // Tab 0 (Memory Region Sub-Tabs: All | Monitored Process | Auto-clean)
+    int rx = 506, rw = std::max(420, w - rx - 24), pw = (rw - 24) / 5;
+    int rtw = (rw - 12) / 3;
+    place(g.btnRegTabs[0], rx,               184, rtw, 25);
+    place(g.btnRegTabs[1], rx + (rtw + 6),   184, rtw, 25);
+    place(g.btnRegTabs[2], rx + 2*(rtw + 6), 184, rw - 2*(rtw + 6), 25);
+    place(g.btnPresetAll,  rx,               214, pw, 23);
+    place(g.btnPresetBal,  rx + (pw + 6),    214, pw, 23);
+    place(g.btnPresetGame, rx + 2*(pw + 6),  214, pw, 23);
+    place(g.btnPresetPf,   rx + 3*(pw + 6),  214, pw, 23);
+    place(g.btnPresetNone, rx + 4*(pw + 6),  214, pw, 23);
+    int cy = 243;
+    for (int i = 0; i < 10; ++i) place(g.chkRegions[i], rx, cy + i * 22, rw, 21);
+    place(g.chkEmptyAll, rx, cy + 10 * 22, rw, 21);
+    place(g.btnRunClean, rx, cy + 11 * 22 + 7, rw, 34);
+    place(g.editReport,    rx,  572, rw, std::max(16, h - 606));
     place(g.btnPurgeP0,    26,  h - 66, 214, 28);
     place(g.btnPurgeSbAll, 248, h - 66, 222, 28);
 
@@ -3391,6 +3493,9 @@ void CreateUI(HWND hwnd) {
     for (int i = 0; i < NUM_TABS; ++i) g.btnTabs[i] = mkBtn(tabNames[i], IDC_TAB_BASE + i);
 
     // Tab 0
+    g.btnRegTabs[0] = mkBtn(L"All (10/10)",              IDC_BTN_REGTAB_ALL);
+    g.btnRegTabs[1] = mkBtn(L"Monitored Process (1/10)", IDC_BTN_REGTAB_MON);
+    g.btnRegTabs[2] = mkBtn(L"Auto-clean (10/10)",       IDC_BTN_REGTAB_AUTO);
     g.btnPresetAll  = mkBtn(L"Check All (0x3FF)", IDC_BTN_PRESET_ALL);
     g.btnPresetBal  = mkBtn(L"Balanced (0x2E7)",  IDC_BTN_PRESET_BAL);
     g.btnPresetGame = mkBtn(L"Fast Gaming",       IDC_BTN_PRESET_GAME);
@@ -3736,8 +3841,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
     }
 
+    case WM_ACTIVATE:
+        if (LOWORD(wParam) == WA_INACTIVE) HideIpPopupIfVisible();
+        break;
+    case WM_ACTIVATEAPP:
+        if (!wParam) HideIpPopupIfVisible();
+        break;
+    case WM_KILLFOCUS:
+        HideIpPopupIfVisible();
+        break;
+
     case WM_SIZE:
-        if (wParam == SIZE_MINIMIZED && g.cfg.minimize_to_tray) { ShowWindow(hwnd, SW_HIDE); return 0; }
+        if (wParam == SIZE_MINIMIZED) {
+            HideIpPopupIfVisible();
+            if (g.cfg.minimize_to_tray) { ShowWindow(hwnd, SW_HIDE); return 0; }
+        }
         LayoutControls(hwnd);
         return 0;
 
@@ -3767,6 +3885,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (std::fabs(g.mon_anim_pos - monTarget) <= 0.02f) g.mon_anim_pos = monTarget;
                 if (g.active_tab == 3) InvalidateRect(hwnd, &g.rcMonSliderCard, FALSE);
             }
+            // Watchdog: if IP popup is visible, verify mouse is still inside rcIpBox & window is visible
+            if (g.ip_popup_visible) {
+                POINT cur{}; GetCursorPos(&cur);
+                POINT cli = cur; ScreenToClient(hwnd, &cli);
+                if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || g.active_tab != 1 || !PtInRect(&g.rcIpBox, cli)) {
+                    HideIpPopupIfVisible();
+                }
+            }
         } else if (wParam == TIMER_TELEMETRY) {
             g.stats = QueryMemoryStats();
             g.hw    = QueryHardwareTelemetry();
@@ -3783,21 +3909,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             bool skipFs = g.cfg.skip_fullscreen_game && IsFullscreenAppActive();
             if (!skipFs && !g.cleaning.load()) {
-                if (g.cfg.monitored_clean_enabled)
-                    EvaluateMonitoredProcesses();
-                if (g.cfg.auto_clean_scope == 0 || g.cfg.auto_clean_scope == 1) {
-                    if (g.cfg.phys_threshold_enabled && g.stats.phys_pct >= static_cast<double>(g.cfg.auto_clean_threshold_pct)) {
+                uint64_t nowMs = GetTickCount64();
+                if (g.cfg.monitored_clean_enabled && (g.cfg.auto_clean_scope == 0 || g.cfg.auto_clean_scope == 2)) {
+                    EvaluateMonitoredProcesses(false);
+                }
+                if ((g.cfg.auto_clean_scope == 0 || g.cfg.auto_clean_scope == 1) && g.cfg.mask_autoclean != 0) {
+                    bool threshCooldownOk = (g.last_threshold_clean_ms == 0 || (nowMs - g.last_threshold_clean_ms) >= 30000ULL);
+                    if (threshCooldownOk && g.cfg.phys_threshold_enabled && g.stats.phys_pct >= static_cast<double>(g.cfg.auto_clean_threshold_pct)) {
+                        g.last_threshold_clean_ms = nowMs;
                         g.auto_clean_countdown = g.cfg.auto_clean_interval_sec;
-                        StartAsyncClean(g.cfg.mask, L"Auto-Clean (Physical RAM Threshold)", false);
-                    } else if (g.cfg.virt_threshold_enabled && g.stats.page_pct >= static_cast<double>(g.cfg.virt_threshold_pct)) {
+                        StartAsyncClean(g.cfg.mask_autoclean, L"Auto-Clean (Physical RAM Threshold)", false);
+                    } else if (threshCooldownOk && g.cfg.virt_threshold_enabled && g.stats.page_pct >= static_cast<double>(g.cfg.virt_threshold_pct)) {
+                        g.last_threshold_clean_ms = nowMs;
                         g.auto_clean_countdown = g.cfg.auto_clean_interval_sec;
-                        StartAsyncClean(g.cfg.mask, L"Auto-Clean (Virtual RAM Threshold)", false);
+                        StartAsyncClean(g.cfg.mask_autoclean, L"Auto-Clean (Virtual RAM Threshold)", false);
                     } else if (g.cfg.auto_clean_enabled) {
-                        uint64_t nowMs = GetTickCount64();
                         if (nowMs - g.last_autoclean_ms >= static_cast<uint64_t>(g.cfg.auto_clean_interval_sec) * 1000ULL) {
                             g.last_autoclean_ms = nowMs;
                             g.auto_clean_countdown = g.cfg.auto_clean_interval_sec;
-                            StartAsyncClean(g.cfg.mask, L"Auto-Clean (Periodic Timer)", false);
+                            StartAsyncClean(g.cfg.mask_autoclean, L"Auto-Clean (Periodic Timer)", false);
                         }
                     }
                 }
@@ -3832,7 +3962,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g.ip_hover_pt = cli;
                 int px = cur.x - 160;
                 int py = cur.y + 18;
-                MONITORINFO mi{ sizeof(mi) };
+                MONITORINFO mi{}; mi.cbSize = sizeof(mi);
                 if (GetMonitorInfoW(MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST), &mi)) {
                     if (px + 346 > mi.rcWork.right - 8) px = mi.rcWork.right - 354;
                     if (px < mi.rcWork.left + 8) px = mi.rcWork.left + 8;
@@ -3890,7 +4020,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v8.7", msgB);
+                UpdateTrayIcon(L"System Memory Manager v8.8", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -4234,7 +4364,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     SaveAppConfig(g.cfg);
                 }
-            } else if (nm->code == LVN_ITEMCHANGED) {
+            } else if (nm->code == LVN_ITEMCHANGED && !g.populating_monitored) {
                 auto* lv = reinterpret_cast<NMLISTVIEW*>(lParam);
                 if ((lv->uChanged & LVIF_STATE) && lv->iItem >= 0 && static_cast<size_t>(lv->iItem) < g.cfg.monitored.size()) {
                     UINT oldChk = (lv->uOldState & LVIS_STATEIMAGEMASK);
@@ -4357,7 +4487,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         auto toggleCfg = [&](bool& field, HWND h) { field = !field; InvalidateRect(h, nullptr, FALSE); SaveAppConfig(g.cfg); };
 
         if (id >= IDC_TAB_BASE && id < IDC_TAB_BASE + NUM_TABS) SwitchTab(id - IDC_TAB_BASE);
-        else if (id == IDC_BTN_QUICK_CLEAN || id == IDC_BTN_RUN_CLEAN) StartAsyncClean(g.cfg.mask, L"Manual Clean", true);
+        else if (id >= IDC_BTN_REGTAB_ALL && id <= IDC_BTN_REGTAB_AUTO) {
+            g.active_region_tab = id - IDC_BTN_REGTAB_ALL;
+            for (int i = 0; i < 3; ++i)  if (g.btnRegTabs[i]) InvalidateRect(g.btnRegTabs[i], nullptr, FALSE);
+            for (int i = 0; i < 10; ++i) if (g.chkRegions[i]) InvalidateRect(g.chkRegions[i], nullptr, FALSE);
+            if (g.chkEmptyAll) InvalidateRect(g.chkEmptyAll, nullptr, FALSE);
+            UpdateCleanButtonLabels();
+            RECT rc{}; GetClientRect(hwnd, &rc);
+            RECT rHdr{ 480, 154, rc.right, 186 };
+            InvalidateRect(hwnd, &rHdr, FALSE);
+        }
+        else if (id == IDC_BTN_QUICK_CLEAN) StartAsyncClean(g.cfg.mask, L"Quick Clean (All)", true);
+        else if (id == IDC_BTN_RUN_CLEAN) {
+            if (g.active_region_tab == 1) EvaluateMonitoredProcesses(true);
+            else if (g.active_region_tab == 2) StartAsyncClean(g.cfg.mask_autoclean, L"Manual Clean (Auto-clean Areas)", true);
+            else StartAsyncClean(g.cfg.mask, L"Manual Clean (All)", true);
+        }
         else if (id == IDC_BTN_PURGE_P0)    StartAsyncClean(REDUCT_STANDBY_PRIORITY0_LIST, L"Standby P0 Purge", false);
         else if (id == IDC_BTN_PURGE_SBALL) StartAsyncClean(REDUCT_STANDBY_LIST, L"Standby P0-P7 Purge", false);
         else if (id == IDC_BTN_PROC_EXPORT)   ExportTelemetryCsvJson(hwnd);
@@ -4387,13 +4532,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         else if (id == IDC_CHK_SKIP_FULLSCR)  toggleCfg(g.cfg.skip_fullscreen_game, g.chkSkipFullscr);
         else if (id == IDC_CHK_GLOBAL_HOTKEY) { toggleCfg(g.cfg.global_hotkey_enabled, g.chkGlobalHotkey); SyncGlobalHotkey(hwnd); }
         else if (id == IDC_CHK_FORCE_RING0_WS) toggleCfg(g.cfg.force_ring0_ws, g.chkForceRing0Ws);
-        else if (id >= IDC_CHK_REG_BASE && id < IDC_CHK_REG_BASE + 10) { g.cfg.mask ^= kRegions[id - IDC_CHK_REG_BASE].mask; repaintRegions(); }
-        else if (id == IDC_CHK_EMPTY_ALL)     { g.cfg.mask = (g.cfg.mask == REDUCT_MASK_ALL) ? 0 : REDUCT_MASK_ALL; repaintRegions(); }
-        else if (id == IDC_BTN_PRESET_ALL)    { g.cfg.mask = REDUCT_MASK_ALL;      repaintRegions(); }
-        else if (id == IDC_BTN_PRESET_BAL)    { g.cfg.mask = REDUCT_MASK_BALANCED; repaintRegions(); }
-        else if (id == IDC_BTN_PRESET_GAME)   { g.cfg.mask = REDUCT_MASK_GAMING;   repaintRegions(); }
-        else if (id == IDC_BTN_PRESET_PF)     { g.cfg.mask = REDUCT_MASK_PAGEFILE; repaintRegions(); }
-        else if (id == IDC_BTN_PRESET_NONE)   { g.cfg.mask = 0;                    repaintRegions(); }
+        else if (id >= IDC_CHK_REG_BASE && id < IDC_CHK_REG_BASE + 10) { ActiveRegionMask() ^= kRegions[id - IDC_CHK_REG_BASE].mask; repaintRegions(); }
+        else if (id == IDC_CHK_EMPTY_ALL)     { uint32_t& m = ActiveRegionMask(); m = (m == REDUCT_MASK_ALL) ? 0 : REDUCT_MASK_ALL; repaintRegions(); }
+        else if (id == IDC_BTN_PRESET_ALL)    { ActiveRegionMask() = REDUCT_MASK_ALL;      repaintRegions(); }
+        else if (id == IDC_BTN_PRESET_BAL)    { ActiveRegionMask() = REDUCT_MASK_BALANCED; repaintRegions(); }
+        else if (id == IDC_BTN_PRESET_GAME)   { ActiveRegionMask() = REDUCT_MASK_GAMING;   repaintRegions(); }
+        else if (id == IDC_BTN_PRESET_PF)     { ActiveRegionMask() = REDUCT_MASK_PAGEFILE; repaintRegions(); }
+        else if (id == IDC_BTN_PRESET_NONE)   { ActiveRegionMask() = 0;                    repaintRegions(); }
         else if (id == IDC_EDIT_PROC_SEARCH && code == EN_CHANGE) RebuildVisibleProcRows();
         else if (id == IDC_BTN_PROC_EXPAND)   { g.proc_tree_expanded = true;  g.collapsed_pids.clear(); RebuildVisibleProcRows(); }
         else if (id == IDC_BTN_PROC_COLLAPSE) { g.proc_tree_expanded = false; g.collapsed_pids.clear(); for (const auto& p : g.processes) if (p.child_count > 0) g.collapsed_pids.insert(p.pid); RebuildVisibleProcRows(); }
@@ -4520,7 +4665,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
         } else if (id == IDC_BTN_MON_SELALL)   SelectAllListView(g.listMonitored, true);
         else if (id == IDC_BTN_MON_CLEAR)      SelectAllListView(g.listMonitored, false);
-        else if (id == IDC_BTN_MON_CLEAN_NOW)  { EvaluateMonitoredProcesses(); PopulateMonitoredList(); }
+        else if (id == IDC_BTN_MON_CLEAN_NOW)  { EvaluateMonitoredProcesses(true); PopulateMonitoredList(); }
         else if (id == IDC_BTN_MON_REMOVE) {
             std::vector<int> sel; int idx = -1;
             while ((idx = ListView_GetNextItem(g.listMonitored, idx, LVNI_SELECTED)) != -1) sel.push_back(idx);
@@ -4566,7 +4711,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.7", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.8", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -4579,7 +4724,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         DestroyWindow(hwnd); return 0;
 
     case WM_EXITSIZEMOVE: {
-        WINDOWPLACEMENT wp{ sizeof(wp) };
+        WINDOWPLACEMENT wp{}; wp.length = sizeof(wp);
         if (GetWindowPlacement(hwnd, &wp)) {
             g.cfg.win_maximized = (wp.showCmd == SW_SHOWMAXIMIZED);
             g.cfg.win_x = wp.rcNormalPosition.left;
@@ -4593,7 +4738,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_DESTROY: {
         CaptureProcColumnLayout();
-        WINDOWPLACEMENT wp{ sizeof(wp) };
+        WINDOWPLACEMENT wp{}; wp.length = sizeof(wp);
         if (GetWindowPlacement(hwnd, &wp)) {
             g.cfg.win_maximized = (wp.showCmd == SW_SHOWMAXIMIZED);
             g.cfg.win_x = wp.rcNormalPosition.left;
@@ -4605,9 +4750,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
         UnregisterHotKey(hwnd, HOTKEY_QUICK_CLEAN);
         KillTimer(hwnd, TIMER_TELEMETRY); KillTimer(hwnd, TIMER_ANIM);
+        KillTimer(hwnd, TIMER_CLEAN_COUNTDOWN); KillTimer(hwnd, TIMER_PERF_60FPS); KillTimer(hwnd, TIMER_IP_HOVER);
+        if (g.hwndIpPopup) { DestroyWindow(g.hwndIpPopup); g.hwndIpPopup = nullptr; }
         DeactivateAbsoluteAuthority();
         if (g.tray_added) { Shell_NotifyIconW(NIM_DELETE, &g.nid); g.tray_added = false; }
         if (g.hTrayIcon)   DestroyIcon(g.hTrayIcon);
+        if (g.hProcIcons)    { ImageList_Destroy(g.hProcIcons);    g.hProcIcons = nullptr; }
+        if (g.hProcChkIcons) { ImageList_Destroy(g.hProcChkIcons); g.hProcChkIcons = nullptr; }
+        if (g.hBmpMonMenu)   { DeleteObject(g.hBmpMonMenu);        g.hBmpMonMenu = nullptr; }
+        if (g.hBmpExclMenu)  { DeleteObject(g.hBmpExclMenu);       g.hBmpExclMenu = nullptr; }
         if (g.hFontTitle)  DeleteObject(g.hFontTitle);
         if (g.hFontBold)   DeleteObject(g.hFontBold);
         if (g.hFontNorm)   DeleteObject(g.hFontNorm);
@@ -4682,7 +4833,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v8.7 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v8.8 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr

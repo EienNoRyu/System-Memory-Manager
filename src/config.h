@@ -12,7 +12,9 @@ constexpr int MAX_PROC_COL_SLOTS = 40;
 constexpr uint64_t DEFAULT_SI_PROC_COL_MASK = 0x00000000000000FFULL;
 
 struct AppConfig {
-    uint32_t mask                     = REDUCT_MASK_ALL;
+    uint32_t mask                     = REDUCT_MASK_ALL;          // Memory Region Tab 0: "All" (Manual / Quick Clean / Hotkey / Tray)
+    uint32_t mask_monitored           = REDUCT_WORKING_SET;       // Memory Region Tab 1: "Monitored Process"
+    uint32_t mask_autoclean           = REDUCT_MASK_ALL;          // Memory Region Tab 2: "Auto-clean" (Periodic & Threshold)
     bool     auto_clean_enabled       = false;
     bool     monitored_clean_enabled  = true;
     int      auto_clean_interval_sec  = 300;

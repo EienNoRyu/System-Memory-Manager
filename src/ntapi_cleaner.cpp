@@ -160,6 +160,7 @@ NtApiTable& GetNtApi() {
 }
 
 SRWLOCK g_log_lock = SRWLOCK_INIT;
+SRWLOCK g_cpu_lock = SRWLOCK_INIT;
 ULONGLONG g_prev_idle = 0, g_prev_kernel = 0, g_prev_user = 0;
 
 void QueryCpuPercents(double& total_pct, double& kernel_pct) {
@@ -174,6 +175,7 @@ void QueryCpuPercents(double& total_pct, double& kernel_pct) {
     ULONGLONG kern = to64(ftKernel);
     ULONGLONG user = to64(ftUser);
 
+    AcquireSRWLockExclusive(&g_cpu_lock);
     if (g_prev_kernel != 0 || g_prev_user != 0) {
         ULONGLONG dIdle = idle - g_prev_idle;
         ULONGLONG dKern = kern - g_prev_kernel;
@@ -189,6 +191,7 @@ void QueryCpuPercents(double& total_pct, double& kernel_pct) {
     g_prev_idle = idle;
     g_prev_kernel = kern;
     g_prev_user = user;
+    ReleaseSRWLockExclusive(&g_cpu_lock);
 }
 
 double ElapsedMs(std::chrono::steady_clock::time_point t0) {
@@ -199,13 +202,6 @@ std::wstring FormatHexStatus(LONG st) {
     std::wostringstream oss;
     oss << L"0x" << std::uppercase << std::hex << std::setw(8) << std::setfill(L'0') << static_cast<uint32_t>(st);
     return oss.str();
-}
-
-bool IsProcessExcluded(const ProcessItem& p, const std::vector<ExcludedEntry>& excluded) {
-    for (const auto& ex : excluded) {
-        if (ProcessMatchesPathRule(p, ex.exe_path, ex.name)) return true;
-    }
-    return false;
 }
 
 struct PidEntry {
@@ -238,6 +234,7 @@ int ParallelTrimProcesses(std::vector<PidEntry>& entries, int& failed_out) {
     for (int t = 0; t < active; ++t) {
         threads[t] = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
             auto* c = static_cast<WorkCtx*>(p);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             ScopedThreadAuthority auth;
             for (;;) {
                 size_t i = c->next_idx->fetch_add(1, std::memory_order_relaxed);
@@ -307,6 +304,18 @@ int ParallelTrimProcesses(std::vector<PidEntry>& entries, int& failed_out) {
     return trimmed.load();
 }
 
+static bool IsCriticalDesktopCompositorProc(const wchar_t* exeName) {
+    if (!exeName || !exeName[0]) return false;
+    static const wchar_t* kCrit[] = {
+        L"dwm.exe", L"csrss.exe", L"wininit.exe", L"winlogon.exe",
+        L"lsass.exe", L"fontdrvhost.exe", L"sihost.exe", L"audiodg.exe"
+    };
+    for (const wchar_t* c : kCrit) {
+        if (_wcsicmp(exeName, c) == 0) return true;
+    }
+    return false;
+}
+
 // Ultra-fast PID collector (~1 ms) without opening handles or querying exe paths
 std::vector<PidEntry> CollectTrimmablePids(const std::vector<ExcludedEntry>& excluded, int& skipped_out) {
     std::vector<PidEntry> pids;
@@ -319,6 +328,7 @@ std::vector<PidEntry> CollectTrimmablePids(const std::vector<ExcludedEntry>& exc
     if (Process32FirstW(snap, &pe)) {
         do {
             if (pe.th32ProcessID <= 4 || pe.th32ProcessID == selfPid) continue;
+            if (IsCriticalDesktopCompositorProc(pe.szExeFile)) continue;
             bool excl = false;
             if (!excluded.empty()) {
                 std::wstring procPath;
@@ -590,6 +600,7 @@ MemoryStats QueryMemoryStats() {
 bool CleanSingleProcess(DWORD pid, int64_t* freed_out) {
     if (freed_out) *freed_out = 0;
     if (pid == 0 || pid == 4) return false;
+    ScopedThreadAuthority auth;
     auto& nt = GetNtApi();
 
     HANDLE hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -1176,29 +1187,8 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
     // -> 4. RegistryCache -> 5. WorkingSets (Ring-0) -> 6. ModifiedPageList (AFTER WorkingSet!)
     // -> 7. ModifiedFileCache (Admin token FlushFileBuffers) -> 8. StandbyList (0-7) -> 9. StandbyP0 -> 10. VirtualRAM
 
-    // 1. Combine Memory Lists (0x020) — deferred to background in Fast 1s Mode so clean finishes in ~1s!
-    if ((mask & REDUCT_COMBINE_MEMORY_LISTS) && !fast_1s_mode) {
-        notifyReg(9, 1);
-        auto t0 = std::chrono::steady_clock::now();
-        RegionResult rr{};
-        rr.mask = REDUCT_COMBINE_MEMORY_LISTS;
-        rr.name = L"Combine Memory Lists (Page Deduplication)";
-        if (nt.NtSetSystemInformation) {
-            SMM_MEMORY_COMBINE_INFORMATION_EX combine{};
-            LogEvent(LogLevel::TRACE, L"NTAPI", L">> TX NtSetSystemInformation(Class=0x82 CombinePhysicalMemory, Len=" + std::to_wstring(sizeof(combine)) + L"B, Hex=[" + HexDumpBytes(&combine, sizeof(combine)) + L"])");
-            rr.ntstatus = nt.NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, &combine, sizeof(combine));
-            LogEvent(LogLevel::TRACE, L"NTAPI", L"<< RX CombinePhysicalMemory NTSTATUS=" + FormatHexStatus(rr.ntstatus) + L" OutHex=[" + HexDumpBytes(&combine, sizeof(combine)) + L"] PagesCombined=" + std::to_wstring(combine.PagesCombined));
-            rr.success = (rr.ntstatus == SMM_STATUS_SUCCESS);
-            rr.freed_bytes = static_cast<int64_t>(combine.PagesCombined) * 4096LL;
-            rr.detail = rr.success
-                ? (L"Combined " + std::to_wstring(combine.PagesCombined) + L" identical pages (" + FormatBytes(rr.freed_bytes) + L")")
-                : (L"NTSTATUS " + FormatHexStatus(rr.ntstatus));
-        }
-        rr.elapsed_ms = ElapsedMs(t0);
-        notifyReg(9, 2, rr.elapsed_ms);
-        AppendLog(L"  [CombineLists] " + rr.detail);
-        report.regions.push_back(std::move(rr));
-    }
+    // v8.8: Combine Memory Lists (0x020) runs AFTER Standby Purge (in Deep Sync mode) or concurrently in BG_DRAIN (in Fast 1s mode)
+    // so MiCombineIdenticalPages scans only compact post-trim resident pages instead of 12+ GB of pre-clean standby/working sets!
 
     // 2. Compression Store Cache (0x100) — FIXED: MemCompressionInfoRequest(22)=Query, SystemStoreTrimRequest(21)=NtSetSystemInformation!
     if (mask & REDUCT_COMPRESSION_STORE) {
@@ -1413,9 +1403,15 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                         sp.ws_before = pmc.WorkingSetSize;
                     }
                     GetProcessWorkingSetSizeEx(hEx, &sp.origMin, &sp.origMax, &sp.origFlags);
-                    if (sp.ws_before > 0) {
+                    // v8.8: Safe Hard-WS Shield budget — never pin more than 25% of total physical RAM
+                    // across excluded processes so Windows DWM/GPU/kernel always retain ample unpinned frames.
+                    SIZE_T maxSafePin = (before.phys_total > 0)
+                        ? static_cast<SIZE_T>(before.phys_total / 4ULL)
+                        : static_cast<SIZE_T>(1024ULL * 1024 * 1024);
+                    if (sp.ws_before > 0 && sp.ws_before <= maxSafePin) {
                         SIZE_T pinMin = ((sp.ws_before + (4ULL * 1024 * 1024) + 4095ULL) & ~4095ULL);
-                        if (pinMin < sp.origMin) pinMin = sp.origMin;
+                        if (pinMin > maxSafePin) pinMin = (maxSafePin & ~4095ULL);
+                        if (pinMin < sp.origMin && sp.origMin <= maxSafePin) pinMin = sp.origMin;
                         SIZE_T pinMax = std::max<SIZE_T>(pinMin + (64ULL * 1024 * 1024), sp.origMax);
                         BOOL okPin = SetProcessWorkingSetSizeEx(hEx, pinMin, pinMax, QUOTA_LIMITS_HARDWS_MIN_ENABLE);
                         DWORD gle = okPin ? 0 : GetLastError();
@@ -1424,6 +1420,9 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                                  L") BeforeWS=" + FormatBytes(static_cast<int64_t>(sp.ws_before)) +
                                  L" HardMin=" + FormatBytes(static_cast<int64_t>(pinMin)) +
                                  L" ok=" + (okPin ? L"1" : L"0") + L" GLE=" + std::to_wstring(gle));
+                    } else if (sp.ws_before > maxSafePin) {
+                        LogEvent(LogLevel::TRACE, L"EXCLUSION_SHIELD", L"Skipped Hard-Pin for " + sp.name + L" (PID " + std::to_wstring(sp.pid) +
+                                 L") WS=" + FormatBytes(static_cast<int64_t>(sp.ws_before)) + L" exceeds 25% RAM safety cap (protected from ParallelTrim)");
                     }
                     shieldedProcs.push_back(std::move(sp));
                 }
@@ -1443,12 +1442,21 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                     ws_after = pmc.WorkingSetSize;
                 }
                 if (sp.shielded) {
-                    SIZE_T rMin = (sp.origMin > 0 && sp.origMin != static_cast<SIZE_T>(-1)) ? sp.origMin : (200ULL * 1024);
-                    SIZE_T rMax = (sp.origMax > rMin && sp.origMax != static_cast<SIZE_T>(-1)) ? sp.origMax : (rMin + 128ULL * 1024 * 1024);
+                    SIZE_T rMin = (sp.origMin >= 200ULL * 1024 && sp.origMin != static_cast<SIZE_T>(-1)) ? sp.origMin : (200ULL * 1024);
+                    SIZE_T rMax = (sp.origMax >= rMin + 1024ULL * 1024 && sp.origMax != static_cast<SIZE_T>(-1)) ? sp.origMax : (rMin + 128ULL * 1024 * 1024);
                     DWORD rFlags = (sp.origFlags & QUOTA_LIMITS_HARDWS_MIN_ENABLE)
                                    ? sp.origFlags
-                                   : ((sp.origFlags & ~QUOTA_LIMITS_HARDWS_MIN_ENABLE) | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
+                                   : (QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
                     BOOL okRest = SetProcessWorkingSetSizeEx(sp.hProc, rMin, rMax, rFlags);
+                    if (!okRest) {
+                        okRest = SetProcessWorkingSetSizeEx(sp.hProc, 200ULL * 1024, 1413120ULL,
+                                                            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+                    }
+                    if (!okRest && ws_after > 0) {
+                        SIZE_T fbMin = std::max<SIZE_T>(200ULL * 1024, (ws_after + 4095ULL) & ~4095ULL);
+                        okRest = SetProcessWorkingSetSizeEx(sp.hProc, fbMin, fbMin + 64ULL * 1024 * 1024,
+                                                            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+                    }
                     double pct = (sp.ws_before > 0) ? (100.0 * static_cast<double>(ws_after) / static_cast<double>(sp.ws_before)) : 100.0;
                     wchar_t pbuf[32]{};
                     swprintf_s(pbuf, L"%.1f%%", pct);
@@ -1552,17 +1560,22 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
             i += static_cast<DWORD>(d.size()) + 1;
             if (GetDriveTypeW(d.c_str()) == DRIVE_FIXED && d.size() >= 2) {
                 wchar_t fsBuf[64] = {};
-                GetVolumeInformationW(d.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fsBuf, 63);
-                fixedVols.push_back({ L"\\\\.\\" + d.substr(0, 2), fsBuf[0] ? std::wstring(fsBuf) : L"UNKNOWN" });
+                // v8.8: Skip raw/unmounted/BitLocker-locked volumes where GetVolumeInformationW fails (eliminates GLE=5 stalls)
+                if (GetVolumeInformationW(d.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fsBuf, 63) && fsBuf[0]) {
+                    fixedVols.push_back({ L"\\\\.\\" + d.substr(0, 2), std::wstring(fsBuf) });
+                }
             }
         }
-        // Parallel multi-volume NTFS flush (one lightweight thread per fixed volume, shaving ~1-1.5s!)
+        // Parallel multi-volume NTFS flush at low I/O priority (THREAD_MODE_BACKGROUND_BEGIN)
+        // so dirty buffers flush 100% without starving foreground reads/page-ins!
         attempted = static_cast<int>(fixedVols.size());
         std::atomic<int> parFlushed{0};
         std::vector<std::thread> volThreads;
         volThreads.reserve(fixedVols.size());
         for (const auto& vf : fixedVols) {
             volThreads.emplace_back([&, vf]() {
+                bool bgIo = (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0);
+                if (!bgIo) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 bool ok = false;
                 {
                     ScopedThreadAuthority volAuth;
@@ -1571,6 +1584,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                 if (!ok) {
                     ok = tryFlushWithFlags(vf.first, vf.second, L"ADMIN", GENERIC_WRITE, FILE_FLAG_BACKUP_SEMANTICS);
                 }
+                if (bgIo) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
                 if (ok) parFlushed.fetch_add(1);
             });
         }
@@ -1637,8 +1651,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
         report.regions.push_back(std::move(rr));
     }
 
-    // 10. Virtual RAM Final Fast Sweep (0x200) — compacts process heap; BG_DRAIN launches AFTER POST-SNAPSHOT to avoid ~900 ms lock stall!
-    bool launch_bg_drain = false;
+    // 10. Virtual RAM Final Fast Sweep (0x200)
     if (mask & REDUCT_VIRTUAL_RAM) {
         notifyReg(7, 1);
         auto t0 = std::chrono::steady_clock::now();
@@ -1646,9 +1659,6 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
         RegionResult rr{};
         rr.mask = REDUCT_VIRTUAL_RAM;
         rr.name = L"Virtual RAM (Final Standby + Heap Sweep)";
-        if (fast_1s_mode && ((mask & REDUCT_MODIFIED_LIST) || (mask & REDUCT_COMBINE_MEMORY_LISTS))) {
-            launch_bg_drain = true;
-        }
         SIZE_T heapMax = HeapCompact(GetProcessHeap(), 0);
         LogEvent(LogLevel::TRACE, L"HEAP", L"HeapCompact(ProcessHeap) largestFreeBlock=" + std::to_wstring(heapMax) + L"B");
         MemoryStats s1 = QueryMemoryStats();
@@ -1661,6 +1671,33 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
         AppendLog(L"  [VirtualRAM] " + rr.detail);
         report.regions.push_back(std::move(rr));
     }
+
+    // Deep Sync Combine Memory Lists (0x020): runs AFTER WorkingSet + Standby so only compact active RAM is scanned!
+    if ((mask & REDUCT_COMBINE_MEMORY_LISTS) && !fast_1s_mode) {
+        notifyReg(9, 1);
+        auto t0 = std::chrono::steady_clock::now();
+        RegionResult rr{};
+        rr.mask = REDUCT_COMBINE_MEMORY_LISTS;
+        rr.name = L"Combine Memory Lists (Page Deduplication)";
+        if (nt.NtSetSystemInformation) {
+            SMM_MEMORY_COMBINE_INFORMATION_EX combine{};
+            LogEvent(LogLevel::TRACE, L"NTAPI", L">> TX NtSetSystemInformation(Class=0x82 CombinePhysicalMemory, Len=" + std::to_wstring(sizeof(combine)) + L"B, Hex=[" + HexDumpBytes(&combine, sizeof(combine)) + L"])");
+            rr.ntstatus = nt.NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, &combine, sizeof(combine));
+            LogEvent(LogLevel::TRACE, L"NTAPI", L"<< RX CombinePhysicalMemory NTSTATUS=" + FormatHexStatus(rr.ntstatus) + L" OutHex=[" + HexDumpBytes(&combine, sizeof(combine)) + L"] PagesCombined=" + std::to_wstring(combine.PagesCombined));
+            rr.success = (rr.ntstatus == SMM_STATUS_SUCCESS);
+            rr.freed_bytes = static_cast<int64_t>(combine.PagesCombined) * 4096LL;
+            rr.detail = rr.success
+                ? (L"Combined " + std::to_wstring(combine.PagesCombined) + L" identical pages (" + FormatBytes(rr.freed_bytes) + L")")
+                : (L"NTSTATUS " + FormatHexStatus(rr.ntstatus));
+        }
+        rr.elapsed_ms = ElapsedMs(t0);
+        notifyReg(9, 2, rr.elapsed_ms);
+        AppendLog(L"  [CombineLists] " + rr.detail);
+        report.regions.push_back(std::move(rr));
+    }
+
+    // v8.8 FIX: Always launch BG_DRAIN in Fast 1s Mode whenever Modified or Combine is checked (even if Virtual RAM is unchecked!)
+    bool launch_bg_drain = (fast_1s_mode && ((mask & REDUCT_MODIFIED_LIST) || (mask & REDUCT_COMBINE_MEMORY_LISTS)));
 
     // Capture POST-SNAPSHOT BEFORE spawning BG_DRAIN so QueryMemoryStats never stalls on MemoryFlushModifiedList (~900 ms faster!)
     MemoryStats after = QueryMemoryStats();
@@ -1698,49 +1735,65 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                     bg_rerun.store(false);
                     auto tBg0 = std::chrono::steady_clock::now();
                     if (ntBg.NtSetSystemInformation) {
-                        // Adaptive 1-Click Ceiling Drain (up to 3 passes):
-                        // Drains the second wave of MemCompression + Modified Pagefile pages created by MemoryEmptyWorkingSets!
-                        uint64_t prevMod = QueryMemoryStats().modified_bytes;
-                        auto tMod0 = std::chrono::steady_clock::now();
-                        if (m & REDUCT_MODIFIED_LIST) bgNotify(8, 1);
-                        for (int dp = 0; dp < 3; ++dp) {
-                            if (m & REDUCT_COMPRESSION_STORE) {
-                                int cp = 0; SIZE_T cpages = 0; DWORD cpid = 0; NTSTATUS_T cst = 0;
-                                TrimCompressionStoreQuick(L"BG_DRAIN", 2, 250.0, cp, cpages, cpid, cst);
-                            }
-                            if (m & REDUCT_MODIFIED_LIST) {
+                        // v8.8: Run BG_DRAIN at low CPU + I/O priority (THREAD_MODE_BACKGROUND_BEGIN)
+                        // so 3-pass Modified flush & Combine NEVER cause desktop stutter or disk starvation!
+                        bool bgIo = (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0);
+                        if (!bgIo) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        // v8.8: Launch CombinePhysicalMemory CONCURRENTLY on its own low-priority Win32 thread
+                        // so it finishes in ~0.6-1.5s instead of waiting 24-28s behind 3x MemoryFlushModifiedList!
+                        HANDLE hCombineTh = nullptr;
+                        if (m & REDUCT_COMBINE_MEMORY_LISTS) {
+                            struct CbCtx { HWND hwnd; UINT rMsg; };
+                            auto* cbc = new CbCtx{ hNotif, rMsg };
+                            hCombineTh = CreateThread(nullptr, 0, [](LPVOID cp) -> DWORD {
+                                auto* c = static_cast<CbCtx*>(cp);
+                                HWND hn = c->hwnd; UINT rm = c->rMsg; delete c;
+                                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                                ScopedThreadAuthority cbAuth;
+                                auto& ntCb = GetNtApi();
+                                auto tCb0 = std::chrono::steady_clock::now();
+                                if (hn && rm) PostMessageW(hn, rm, MAKEWPARAM(9, 1), 0);
+                                SMM_MEMORY_COMBINE_INFORMATION_EX cb{};
+                                LogEvent(LogLevel::TRACE, L"BG_DRAIN", L">> TX [Async-Parallel] NtSetSystemInformation(Class=0x82 CombinePhysicalMemory)");
+                                NTSTATUS_T stc = ntCb.NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, &cb, sizeof(cb));
+                                LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"<< RX [Async-Parallel] CombinePhysicalMemory NTSTATUS=" + FormatHexStatus(stc) +
+                                         L" PagesCombined=" + std::to_wstring(cb.PagesCombined) + L" (" + FormatBytes(static_cast<int64_t>(cb.PagesCombined) * 4096LL) + L")");
+                                double cbMs = ElapsedMs(tCb0);
+                                if (hn && rm) PostMessageW(hn, rm, MAKEWPARAM(9, 2), static_cast<LPARAM>(cbMs));
+                                return 0;
+                            }, cbc, 0, nullptr);
+                            if (!hCombineTh) delete cbc;
+                        }
+                        if (m & REDUCT_MODIFIED_LIST) {
+                            // Adaptive 1-Click Ceiling Drain (up to 3 passes) at low I/O priority:
+                            uint64_t prevMod = QueryMemoryStats().modified_bytes;
+                            auto tMod0 = std::chrono::steady_clock::now();
+                            bgNotify(8, 1);
+                            for (int dp = 0; dp < 3; ++dp) {
+                                if (dp > 0) Sleep(120); // Brief yield so foreground I/O drains cleanly
+                                if (m & REDUCT_COMPRESSION_STORE) {
+                                    int cp = 0; SIZE_T cpages = 0; DWORD cpid = 0; NTSTATUS_T cst = 0;
+                                    TrimCompressionStoreQuick(L"BG_DRAIN", 2, 250.0, cp, cpages, cpid, cst);
+                                }
                                 ULONG c3 = MemoryFlushModifiedList;
                                 LogEvent(LogLevel::TRACE, L"BG_DRAIN", L">> TX [Async Pass " + std::to_wstring(dp + 1) + L"] MemoryFlushModifiedList=3");
                                 NTSTATUS_T st3 = ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c3, sizeof(c3));
                                 LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"<< RX [Async Pass " + std::to_wstring(dp + 1) + L"] MemoryFlushModifiedList NTSTATUS=" + FormatHexStatus(st3));
+                                if (m & REDUCT_STANDBY_LIST) {
+                                    ULONG c4 = MemoryPurgeStandbyList;
+                                    NTSTATUS_T st4 = ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c4, sizeof(c4));
+                                    LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"<< RX [Async Pass " + std::to_wstring(dp + 1) + L"] MemoryPurgeStandbyList NTSTATUS=" + FormatHexStatus(st4));
+                                }
+                                MemoryStats mid = QueryMemoryStats();
+                                uint64_t curMod = mid.modified_bytes;
+                                if (curMod < 128ULL * 1024 * 1024) break;
+                                if (dp > 0 && curMod + (32ULL * 1024 * 1024) >= prevMod) break;
+                                prevMod = curMod;
                             }
-                            if (m & REDUCT_STANDBY_LIST) {
-                                ULONG c4 = MemoryPurgeStandbyList;
-                                NTSTATUS_T st4 = ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c4, sizeof(c4));
-                                LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"<< RX [Async Pass " + std::to_wstring(dp + 1) + L"] MemoryPurgeStandbyList NTSTATUS=" + FormatHexStatus(st4));
-                            }
-                            MemoryStats mid = QueryMemoryStats();
-                            uint64_t curMod = mid.modified_bytes;
-                            if (curMod < 128ULL * 1024 * 1024) break; // Modified list drained!
-                            if (dp > 0 && curMod + (32ULL * 1024 * 1024) >= prevMod) break; // Diminishing returns
-                            prevMod = curMod;
+                            bgNotify(8, 2, ElapsedMs(tMod0));
                         }
-                        if (m & REDUCT_MODIFIED_LIST) bgNotify(8, 2, ElapsedMs(tMod0));
-                        if (m & REDUCT_COMBINE_MEMORY_LISTS) {
-                            auto tCb0 = std::chrono::steady_clock::now();
-                            bgNotify(9, 1);
-                            SMM_MEMORY_COMBINE_INFORMATION_EX cb{};
-                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L">> TX [Async] NtSetSystemInformation(Class=0x82 CombinePhysicalMemory)");
-                            NTSTATUS_T stc = ntBg.NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, &cb, sizeof(cb));
-                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"<< RX [Async] CombinePhysicalMemory NTSTATUS=" + FormatHexStatus(stc) +
-                                     L" PagesCombined=" + std::to_wstring(cb.PagesCombined) + L" (" + FormatBytes(static_cast<int64_t>(cb.PagesCombined) * 4096LL) + L")");
-                            if (m & REDUCT_STANDBY_LIST) {
-                                ULONG c4b = MemoryPurgeStandbyList;
-                                NTSTATUS_T st4b = ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c4b, sizeof(c4b));
-                                LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"<< RX [Async Post-Combine] MemoryPurgeStandbyList NTSTATUS=" + FormatHexStatus(st4b));
-                            }
-                            bgNotify(9, 2, ElapsedMs(tCb0));
-                        }
+                        if (hCombineTh) { WaitForSingleObject(hCombineTh, 15000); CloseHandle(hCombineTh); }
+                        if (bgIo) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
                     }
                     MemoryStats postBg = QueryMemoryStats();
                     LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"POST-DRAIN SNAPSHOT (" + std::to_wstring(static_cast<int>(ElapsedMs(tBg0))) + L" ms) | " + FormatMemListsTrace(postBg));

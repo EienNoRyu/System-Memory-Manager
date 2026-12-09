@@ -1,3 +1,35 @@
+# System Memory Manager v8.8 — LBBDSA Stability, Zero-Lag, Fast Combine & Tabbed Memory Regions
+
+## Release Highlights (v8.8)
+1. **Zero-Lag RAM Cleaning (Zero Potency Loss)**:
+   - Elevated `ParallelTrimProcesses` worker threads to `THREAD_PRIORITY_BELOW_NORMAL` and protected critical desktop compositor/audio/session processes (`dwm.exe`, `csrss.exe`, `wininit.exe`, `winlogon.exe`, `lsass.exe`, `fontdrvhost.exe`, `sihost.exe`, `audiodg.exe`) from destructive hard-quota stripping while keeping full Ring-0 `MemoryEmptyWorkingSets` + full 400+ process trim depth.
+   - `REDUCT_MODIFIED_FILE_CACHE` (`VOLFLUSH`) now skips unmounted/RAW/inaccessible volumes (`GetVolumeInformationW` failure, eliminating 132 `GLE=5` stalls on `\.\E:`) and executes volume flushes at low I/O priority (`THREAD_MODE_BACKGROUND_BEGIN`).
+   - `BG_DRAIN` runs its 3-pass `MemoryFlushModifiedList` ceiling drain at `THREAD_MODE_BACKGROUND_BEGIN` with 120ms inter-pass I/O yields so foreground apps stay responsive.
+   - Eliminated double `EnumerateProcessesHierarchical()` per telemetry tick on the GUI thread and cached `dxgi.dll` / `iphlpapi.dll` module handles instead of per-second `LoadLibrary`/`FreeLibrary`.
+   - Added a 30-second post-clean cooldown on Physical/Virtual RAM threshold Auto-Clean triggers to prevent continuous 10-second loop storms.
+
+2. **Monitored Auto-Clean Fix + Tabbed Memory Region Selector (`All` | `Monitored Process` | `Auto-clean`)**:
+   - Fixed critical `LVN_ITEMCHANGED` re-entrancy bug in `PopulateMonitoredList()` that silently set `r.enabled = false` during list population and fired burst `config.ini` saves.
+   - Fixed `EvaluateMonitoredProcesses()` to evaluate **Combined Working Set** across all running instances of a rule (matching the UI `"Combined RAM"` column), added `ScopedThreadAuthority` inside `CleanSingleProcess()` for elevated/system processes, and made `"Clean Monitored Now"` force an immediate clean regardless of cooldown/threshold.
+   - Added 3 independent **Memory Region** sub-tabs inside Tab 0 (**All**, **Monitored Process**, **Auto-clean**), persisted as `Mask`, `MaskMonitored`, and `MaskAutoClean` in `config.ini`, so each cleaning mode cleans strictly its own configured areas.
+
+3. **Fast Combined Memory List (`CombinePhysicalMemory`)**:
+   - Decoupled `BG_DRAIN` launch from `REDUCT_VIRTUAL_RAM` (fixing silent skip of Modified/Combine when Virtual RAM was unchecked in Fast 1s Mode).
+   - Launched `CombinePhysicalMemory` concurrently on its own low-priority Win32 thread at the start of `BG_DRAIN` instead of blocking 24–28 seconds behind 3 passes of `MemoryFlushModifiedList`, and moved Deep Sync Combine after Standby purge so only compact post-trim RAM is scanned.
+
+4. **Eliminated System Freezes & Permanently Stuck Screen Areas**:
+   - Fixed `EXCLUSION_SHIELD` Hard-WS pinning: capped hard-pinning at 25% of total physical RAM and added multi-fallback quota restoration (`QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE`) so `restoreOk=0` never leaves 2+ GB permanently locked starving DWM/GPU.
+   - Removed `DWMWA_CLOAK` toggling from `ToggleWindowShowHide()` to prevent DWM compositor ghost/stuck rectangles.
+   - Added `WM_ACTIVATE`, `WM_ACTIVATEAPP`, `WM_KILLFOCUS`, `SIZE_MINIMIZED`, and cursor-bounds watchdog auto-hide for `hwndIpPopup` (`WS_EX_TOPMOST`).
+   - Fixed `ActivateAbsoluteAuthority()` to call `RevertToSelf()` after duplicating TI/SYSTEM tokens so the main GUI thread never remains permanently impersonating `TrustedInstaller`.
+
+5. **Full-Codebase LBBDSA Bug Fixes**:
+   - Fixed duplicate control ID `1312` (`IDC_BTN_PROC_RESTART` vs `IDC_BTN_PROC_SNAPDIFF` -> reassigned `IDC_BTN_PROC_RESTART = 1313`) where clicking "Restart Process" triggered "Snap / Diff".
+   - Registered missing PDH counter `\GPU Process Memory(*)\Dedicated Usage` (`hProcDedMem`) in `PdhGpuTracker::Init()` so Process `GPU VRAM` populates.
+   - Added `SRWLOCK` thread-safety to `QueryCpuPercents()` and cleaned up all leaked `HIMAGELIST`, `HBITMAP`, `HWND`, and timer handles in `WM_DESTROY`.
+
+---
+
 ## v8.7
 - Upgraded top-bar permission control to a 3-stage animated slider (**Standard User** -- **Administrator** -- **TI**) with distinct stage colors, custom vector icons, clickable node stops, and persisted `PermissionStage` state.
 - Added **`IP`** (Inherit Privileges) toggle box beside **Restart Process** in Tab 1: flat slate when disabled (default — safely de-elevates restarted apps to Standard User via `CreateProcessWithTokenW` using `explorer.exe`'s shell token) and luminous golden-amber glow when enabled (restarted apps inherit System Memory Manager's active permission stage).

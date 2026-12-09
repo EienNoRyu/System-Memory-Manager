@@ -139,6 +139,7 @@ struct PdhGpuTracker {
         if (PdhAddEnglishCounterW(hQuery, L"\\GPU Engine(*)\\Utilization Percentage", 0, &hEng) == ERROR_SUCCESS) okAny = true;
         if (PdhAddEnglishCounterW(hQuery, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &hDedMem) == ERROR_SUCCESS) okAny = true;
         if (PdhAddEnglishCounterW(hQuery, L"\\GPU Adapter Memory(*)\\Shared Usage", 0, &hShrMem) == ERROR_SUCCESS) okAny = true;
+        if (PdhAddEnglishCounterW(hQuery, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &hProcDedMem) == ERROR_SUCCESS) okAny = true;
         if (okAny) {
             PdhCollectQueryData(hQuery);
             available = true;
@@ -364,7 +365,7 @@ void QueryGpuMultiEngine(HardwareTelemetry& out) {
     g_proc_gpu_cache.swap(procGpuMap);
     ReleaseSRWLockExclusive(&g_proc_gpu_lock);
 
-    HMODULE hDxgi = LoadLibraryW(L"dxgi.dll");
+    static HMODULE hDxgi = LoadLibraryW(L"dxgi.dll");
     if (hDxgi) {
         using PFN_CreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
         auto fnCreate = reinterpret_cast<PFN_CreateDXGIFactory1>(GetProcAddress(hDxgi, "CreateDXGIFactory1"));
@@ -444,7 +445,6 @@ void QueryGpuMultiEngine(HardwareTelemetry& out) {
                 factory->Release();
             }
         }
-        FreeLibrary(hDxgi);
     }
 
     // Sort GPUs permanently by name A-Z (discrete/higher VRAM ties broken consistently)
@@ -468,7 +468,7 @@ void QueryGpuMultiEngine(HardwareTelemetry& out) {
 }
 
 void QueryNetworkPerAdapter(HardwareTelemetry& out, double dt_sec) {
-    HMODULE hIp = LoadLibraryW(L"iphlpapi.dll");
+    static HMODULE hIp = LoadLibraryW(L"iphlpapi.dll");
     if (!hIp) { out.net_adapter_name = L"Network Adapter"; return; }
 
     std::unordered_map<DWORD, std::wstring> idx_to_ip;
@@ -664,7 +664,6 @@ void QueryNetworkPerAdapter(HardwareTelemetry& out, double dt_sec) {
     out.net_hist_recv_bps = g_prev.agg_recv_bps;
     out.net_hist_send_bps = g_prev.agg_send_bps;
 
-    FreeLibrary(hIp);
     if (out.net_adapter_name.empty()) out.net_adapter_name = L"Ethernet / Wi-Fi";
 }
 

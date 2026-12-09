@@ -13,7 +13,9 @@ std::wstring ConfigFilePath() { return GetAppDirectory() + L"config.ini"; }
 AppConfig LoadAppConfig() {
     AppConfig c{};
     std::wstring path = ConfigFilePath();
-    c.mask                     = GetPrivateProfileIntW(L"General", L"Mask", REDUCT_MASK_ALL, path.c_str());
+    c.mask                     = GetPrivateProfileIntW(L"General", L"Mask", REDUCT_MASK_ALL, path.c_str()) & REDUCT_MASK_ALL;
+    c.mask_monitored           = GetPrivateProfileIntW(L"General", L"MaskMonitored", REDUCT_WORKING_SET, path.c_str()) & REDUCT_MASK_ALL;
+    c.mask_autoclean           = GetPrivateProfileIntW(L"General", L"MaskAutoClean", c.mask, path.c_str()) & REDUCT_MASK_ALL;
     c.auto_clean_enabled       = GetPrivateProfileIntW(L"General", L"AutoClean", 0, path.c_str()) != 0;
     c.auto_clean_interval_sec  = std::max(10, static_cast<int>(GetPrivateProfileIntW(L"General", L"IntervalSec", 300, path.c_str())));
     c.phys_threshold_enabled   = GetPrivateProfileIntW(L"General", L"PhysThreshOn", 1, path.c_str()) != 0;
@@ -92,8 +94,6 @@ AppConfig LoadAppConfig() {
 
             MonitoredRule r{};
             r.enabled = (parts[0] == L"1");
-            // v7.8 format: enabled|name|exe_path|threshold_mb|cooldown_sec
-            // legacy format: enabled|name|threshold_mb|cooldown_sec|pinned_pid
             if (parts.size() >= 5 && (parts[2].find(L'\\') != std::wstring::npos || parts[2].find(L'/') != std::wstring::npos || parts[2].empty())) {
                 r.name         = parts[1];
                 r.exe_path     = parts[2];
@@ -128,8 +128,6 @@ AppConfig LoadAppConfig() {
             if (parts.empty()) continue;
 
             ExcludedEntry e{};
-            // v7.8 format: name|exe_path|timestamp (where parts[1] has path slash or is empty)
-            // legacy format: name|pinned_pid|timestamp (where parts[1] is numeric)
             e.name = ExtractFileNameFromPath(parts[0]);
             if (parts.size() >= 2 && (parts[1].find(L'\\') != std::wstring::npos || parts[1].find(L'/') != std::wstring::npos)) {
                 e.exe_path  = parts[1];
@@ -149,7 +147,9 @@ AppConfig LoadAppConfig() {
     SetActiveLogLevel(static_cast<LogLevel>(c.log_level));
     LogEvent(LogLevel::TRACE, L"CONFIG",
              L"Loaded config from " + path +
-             L" | Mask=0x" + std::to_wstring(c.mask) +
+             L" | MaskAll=" + std::to_wstring(c.mask) +
+             L" MaskMon=" + std::to_wstring(c.mask_monitored) +
+             L" MaskAuto=" + std::to_wstring(c.mask_autoclean) +
              L" Win=" + std::to_wstring(c.win_w) + L"x" + std::to_wstring(c.win_h) +
              L" Max=" + (c.win_maximized ? L"1" : L"0") +
              L" Monitored=" + std::to_wstring(c.monitored.size()) +
@@ -163,6 +163,8 @@ void SaveAppConfig(const AppConfig& c) {
     auto putI = [&](const wchar_t* sec, const wchar_t* k, int v)  { WritePrivateProfileStringW(sec, k, std::to_wstring(v).c_str(), path.c_str()); };
 
     WritePrivateProfileStringW(L"General", L"Mask", std::to_wstring(c.mask).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"General", L"MaskMonitored", std::to_wstring(c.mask_monitored).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"General", L"MaskAutoClean", std::to_wstring(c.mask_autoclean).c_str(), path.c_str());
     putB(L"General", L"AutoClean", c.auto_clean_enabled);
     putI(L"General", L"IntervalSec", c.auto_clean_interval_sec);
     putB(L"General", L"PhysThreshOn", c.phys_threshold_enabled);
@@ -232,7 +234,10 @@ void SaveAppConfig(const AppConfig& c) {
 
     LogEvent(LogLevel::TRACE, L"CONFIG",
              L"Saved config to " + path +
-             L" | Win=" + std::to_wstring(c.win_w) + L"x" + std::to_wstring(c.win_h) +
+             L" | MaskAll=" + std::to_wstring(c.mask) +
+             L" MaskMon=" + std::to_wstring(c.mask_monitored) +
+             L" MaskAuto=" + std::to_wstring(c.mask_autoclean) +
+             L" Win=" + std::to_wstring(c.win_w) + L"x" + std::to_wstring(c.win_h) +
              L" Max=" + (c.win_maximized ? L"1" : L"0") +
              L" Monitored=" + std::to_wstring(c.monitored.size()) +
              L" Excluded=" + std::to_wstring(c.excluded.size()));
