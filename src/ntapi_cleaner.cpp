@@ -7,6 +7,7 @@
 #include <shellapi.h>
 #include <psapi.h>
 #include <winver.h>
+#include <winioctl.h>
 #include <chrono>
 #include <sstream>
 #include <iomanip>
@@ -115,7 +116,7 @@ static void CaptureExcludedHotRanges(const std::vector<std::pair<DWORD, std::wst
                                      std::vector<ExcludedRewarmState>& out_states) {
     out_states.clear();
     out_states.reserve(excl_running.size());
-    constexpr SIZE_T kMaxBytesPerProc = 512ULL * 1024ULL * 1024ULL;
+    constexpr SIZE_T kHardMaxBytesPerProc = 512ULL * 1024ULL * 1024ULL;
     constexpr size_t kMaxRangesPerProc = 2048;
 
     for (const auto& ep : excl_running) {
@@ -130,10 +131,19 @@ static void CaptureExcludedHotRanges(const std::vector<std::pair<DWORD, std::wst
         PROCESS_MEMORY_COUNTERS pmc{};
         if (GetProcessMemoryInfo(hP, &pmc, sizeof(pmc))) st.ws_before = pmc.WorkingSetSize;
 
+        // v9.4.1 FIX (#36): Bound re-warm capture tightly to BeforeWS (+14% headroom, min 4 MB, max 512 MB)
+        // and prioritize MEM_PRIVATE ranges first so cold committed mappings are never inflated by 5x-36x.
+        SIZE_T procCapBytes = (st.ws_before > 0)
+            ? std::min<SIZE_T>(kHardMaxBytesPerProc, std::max<SIZE_T>(st.ws_before + (st.ws_before / 7ULL), 4ULL * 1024ULL * 1024ULL))
+            : (16ULL * 1024ULL * 1024ULL);
+
+        std::vector<SMM_MEMORY_RANGE_ENTRY> privRanges;
+        std::vector<SMM_MEMORY_RANGE_ENTRY> otherRanges;
         uintptr_t addr = 0;
-        SIZE_T totalBytes = 0;
+        SIZE_T privBytes = 0;
+        SIZE_T otherBytes = 0;
         MEMORY_BASIC_INFORMATION mbi{};
-        while (st.ranges.size() < kMaxRangesPerProc && totalBytes < kMaxBytesPerProc &&
+        while ((privRanges.size() + otherRanges.size()) < kMaxRangesPerProc &&
                VirtualQueryEx(hP, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == sizeof(mbi)) {
             uintptr_t nextAddr = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
             if (nextAddr <= addr) break;
@@ -141,12 +151,35 @@ static void CaptureExcludedHotRanges(const std::vector<std::pair<DWORD, std::wst
             if (mbi.State == MEM_COMMIT && mbi.RegionSize > 0 &&
                 !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
                 (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY))) {
-                SIZE_T take = std::min<SIZE_T>(mbi.RegionSize, kMaxBytesPerProc - totalBytes);
-                if (take > 0) {
-                    st.ranges.push_back({ mbi.BaseAddress, take });
-                    totalBytes += take;
+                if (mbi.Type == MEM_PRIVATE) {
+                    if (privBytes < procCapBytes) {
+                        SIZE_T take = std::min<SIZE_T>(mbi.RegionSize, procCapBytes - privBytes);
+                        if (take > 0) {
+                            privRanges.push_back({ mbi.BaseAddress, take });
+                            privBytes += take;
+                        }
+                    }
+                } else if (otherBytes < procCapBytes) {
+                    SIZE_T take = std::min<SIZE_T>(mbi.RegionSize, procCapBytes - otherBytes);
+                    if (take > 0) {
+                        otherRanges.push_back({ mbi.BaseAddress, take });
+                        otherBytes += take;
+                    }
                 }
             }
+        }
+        SIZE_T added = 0;
+        for (const auto& r : privRanges) {
+            if (added >= procCapBytes || st.ranges.size() >= kMaxRangesPerProc) break;
+            SIZE_T take = std::min<SIZE_T>(r.NumberOfBytes, procCapBytes - added);
+            st.ranges.push_back({ r.VirtualAddress, take });
+            added += take;
+        }
+        for (const auto& r : otherRanges) {
+            if (added >= procCapBytes || st.ranges.size() >= kMaxRangesPerProc) break;
+            SIZE_T take = std::min<SIZE_T>(r.NumberOfBytes, procCapBytes - added);
+            st.ranges.push_back({ r.VirtualAddress, take });
+            added += take;
         }
         out_states.push_back(std::move(st));
     }
@@ -162,24 +195,39 @@ static void RewarmExcludedProcesses(std::vector<ExcludedRewarmState>& states) {
         uint64_t ws_after_r0 = 0;
         if (GetProcessMemoryInfo(st.hProc, &pmcR0, sizeof(pmcR0))) ws_after_r0 = pmcR0.WorkingSetSize;
 
-        // 1. Hint OS prefetcher for file-backed/image ranges
+        // 1. Hint OS prefetcher for captured bounded ranges
         if (fnPrefetch && !st.ranges.empty()) {
             fnPrefetch(st.hProc, static_cast<ULONG_PTR>(st.ranges.size()), st.ranges.data(), 0);
         }
-        // 2. Deterministic KeStackAttachProcess soft-fault Re-Warm via ReadProcessMemory:
-        //    pulls private & image pages straight back from Standby/Transition into active Working Set with 0 disk I/O!
+        // 2. Deterministic KeStackAttachProcess soft-fault Re-Warm via ReadProcessMemory,
+        //    strictly bounded to BeforeWS so cold committed pages are never over-inflated (#36).
+        SIZE_T maxTouchBytes = (st.ws_before > 0)
+            ? std::min<SIZE_T>(512ULL * 1024ULL * 1024ULL, std::max<SIZE_T>(st.ws_before + (st.ws_before / 7ULL), 4ULL * 1024ULL * 1024ULL))
+            : (16ULL * 1024ULL * 1024ULL);
+        uint64_t wsStopTarget = (st.ws_before >= 8ULL * 1024ULL * 1024ULL) ? ((st.ws_before * 98ULL) / 100ULL) : 0ULL;
         SIZE_T totalTouched = 0;
+        SIZE_T sinceCheck = 0;
+        bool reachedTarget = (wsStopTarget > 0 && ws_after_r0 >= wsStopTarget);
         for (const auto& rg : st.ranges) {
+            if (reachedTarget || totalTouched >= maxTouchBytes) break;
             uintptr_t cur = reinterpret_cast<uintptr_t>(rg.VirtualAddress);
-            SIZE_T rem = rg.NumberOfBytes;
-            while (rem > 0) {
+            SIZE_T rem = std::min<SIZE_T>(rg.NumberOfBytes, maxTouchBytes - totalTouched);
+            while (rem > 0 && !reachedTarget) {
                 SIZE_T chunk = std::min<SIZE_T>(rem, kChunkBytes);
                 SIZE_T got = 0;
                 if (ReadProcessMemory(st.hProc, reinterpret_cast<LPCVOID>(cur), scratch.data(), chunk, &got)) {
                     totalTouched += got;
+                    sinceCheck += got;
                 }
                 cur += chunk;
                 rem -= chunk;
+                if (wsStopTarget > 0 && sinceCheck >= 8ULL * 1024ULL * 1024ULL) {
+                    sinceCheck = 0;
+                    PROCESS_MEMORY_COUNTERS pmcCur{};
+                    if (GetProcessMemoryInfo(st.hProc, &pmcCur, sizeof(pmcCur)) && pmcCur.WorkingSetSize >= wsStopTarget) {
+                        reachedTarget = true;
+                    }
+                }
             }
         }
 
@@ -1426,79 +1474,157 @@ static bool TrimCompressionStoreQuick(const wchar_t* tag, int max_passes, double
 }
 
 static std::atomic<bool> g_clean_in_progress{false};
+static std::atomic<bool> g_bg_drain_active{false};
 
-// Reusable parallel multi-volume NTFS/FAT32 buffer flush helper (used by both Deep Sync & Fast-Mode BG_DRAIN)
+bool IsBgDrainActive() {
+    return g_bg_drain_active.load(std::memory_order_acquire);
+}
+
+// v9.4.1 FIX (#34): Pure physical-backing volume guard — rejects virtual/FUSE/cloud/Dokan/WinFsp/GoogleDriveFS/FAT32 mounts
+// that deadlock the Windows VFS / Filter Manager / Explorer / USB stack when raw-flushed via NtFlushBuffersFile.
+bool IsSafeVolumeForKernelFlush(const std::wstring& fs_name, const std::wstring& dos_device_target, bool has_physical_disk_number) {
+    if (fs_name.empty() || dos_device_target.empty() || !has_physical_disk_number) return false;
+    if (_wcsicmp(fs_name.c_str(), L"NTFS") != 0 && _wcsicmp(fs_name.c_str(), L"ReFS") != 0) return false;
+    std::wstring low = dos_device_target;
+    for (auto& ch : low) ch = static_cast<wchar_t>(towlower(ch));
+    static const wchar_t* kBlockedSubstrings[] = {
+        L"googledrive", L"gdrive", L"dokan", L"winfsp", L"cbfs", L"eldos",
+        L"rclone", L"veracrypt", L"imdisk", L"ramdisk", L"\\device\\mup",
+        L"lanmanredirector", L"webdav", L"\\??\\", L"encfs", L"boxcryptor", L"cloudfiles"
+    };
+    for (const wchar_t* bad : kBlockedSubstrings) {
+        if (low.find(bad) != std::wstring::npos) return false;
+    }
+    bool isHarddiskVol = (low.rfind(L"\\device\\harddiskvolume", 0) == 0) ||
+                         (low.rfind(L"\\device\\volume{", 0) == 0);
+    return isHarddiskVol;
+}
+
+static bool QueryVolumeHasPhysicalDiskNumber(const std::wstring& volPath) {
+    HANDLE hMeta = CreateFileW(volPath.c_str(), 0,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hMeta == INVALID_HANDLE_VALUE) return false;
+    STORAGE_DEVICE_NUMBER sdn{};
+    DWORD retBytes = 0;
+    BOOL ok = DeviceIoControl(hMeta, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                              nullptr, 0, &sdn, sizeof(sdn), &retBytes, nullptr);
+    CloseHandle(hMeta);
+    return (ok != FALSE && sdn.DeviceType == FILE_DEVICE_DISK);
+}
+
+// v9.4.1 FIX (#34): Safe sequential, physical-NTFS-only, per-volume timeout-guarded (2500ms + CancelSynchronousIo)
+// volume flush helper — eliminates multi-volume lock inversion & virtual FUSE/GoogleDriveFS OS hangs.
 static void FlushMountedVolumesParallel(int& flushed_out, int& attempted_out) {
     flushed_out = 0;
     attempted_out = 0;
-    auto& nt = GetNtApi();
-    auto tryFlushWithFlags = [&](const std::wstring& volPath, const std::wstring& fsName, const wchar_t* tokLabel, DWORD access, DWORD flags) -> bool {
-        HANDLE hVol = CreateFileW(volPath.c_str(), access,
-                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                  nullptr, OPEN_EXISTING, flags, nullptr);
-        if (hVol == INVALID_HANDLE_VALUE) {
-            LogEvent(LogLevel::TRACE, L"VOLFLUSH", L"CreateFileW(" + volPath + L" FS=" + fsName + L" Tok=" + tokLabel +
-                     L") FAILED GLE=" + std::to_wstring(GetLastError()));
-            return false;
-        }
-        bool okF = false;
-        if (nt.NtFlushBuffersFile) {
-            SMM_IO_STATUS_BLOCK isb{};
-            NTSTATUS_T ntfst = nt.NtFlushBuffersFile(hVol, &isb);
-            okF = (ntfst == SMM_STATUS_SUCCESS);
-            LogEvent(LogLevel::TRACE, L"VOLFLUSH", L"NtFlushBuffersFile(" + volPath + L" FS=" + fsName + L" Tok=" + tokLabel +
-                     L") NTSTATUS=" + FormatHexStatus(ntfst));
-        }
-        if (!okF) {
-            okF = (FlushFileBuffers(hVol) != 0);
-            LogEvent(LogLevel::TRACE, L"VOLFLUSH", L"FlushFileBuffers(" + volPath + L" Tok=" + tokLabel +
-                     L") ok=" + (okF ? L"1" : L"0") + L" GLE=" + std::to_wstring(GetLastError()));
-        }
-        CloseHandle(hVol);
-        return okF;
-    };
     wchar_t drives[512] = {};
     DWORD len = GetLogicalDriveStringsW(511, drives);
-    std::vector<std::pair<std::wstring, std::wstring>> fixedVols;
+    std::vector<std::pair<std::wstring, std::wstring>> safeVols;
     for (DWORD i = 0; i < len; ) {
         std::wstring d(&drives[i]);
         i += static_cast<DWORD>(d.size()) + 1;
         if (GetDriveTypeW(d.c_str()) == DRIVE_FIXED && d.size() >= 2) {
+            std::wstring driveColon = d.substr(0, 2);
+            std::wstring volPath = L"\\\\.\\" + driveColon;
             wchar_t fsBuf[64] = {};
-            if (GetVolumeInformationW(d.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fsBuf, 63) && fsBuf[0]) {
-                fixedVols.push_back({ L"\\\\.\\" + d.substr(0, 2), std::wstring(fsBuf) });
+            wchar_t dosTarget[512] = {};
+            bool hasFs = (GetVolumeInformationW(d.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fsBuf, 63) && fsBuf[0]);
+            bool hasDos = (QueryDosDeviceW(driveColon.c_str(), dosTarget, 511) > 0);
+            bool hasPhys = QueryVolumeHasPhysicalDiskNumber(volPath);
+            std::wstring fsStr = hasFs ? std::wstring(fsBuf) : L"UNKNOWN";
+            std::wstring dosStr = hasDos ? std::wstring(dosTarget) : L"";
+            if (IsSafeVolumeForKernelFlush(fsStr, dosStr, hasPhys)) {
+                safeVols.push_back({ volPath, fsStr });
+            } else {
+                LogEvent(LogLevel::TRACE, L"VOLFLUSH",
+                         L"Skipped non-physical/virtual/non-NTFS volume " + volPath +
+                         L" (FS=" + fsStr + L" Dev=" + dosStr + L" PhysDisk=" + (hasPhys ? L"1" : L"0") + L")");
             }
         }
     }
-    attempted_out = static_cast<int>(fixedVols.size());
-    std::atomic<int> parFlushed{0};
-    std::vector<std::thread> volThreads;
-    volThreads.reserve(fixedVols.size());
-    for (const auto& vf : fixedVols) {
-        volThreads.emplace_back([&, vf]() {
-            try {
-                if (g_cleaner_shutdown.load(std::memory_order_relaxed)) return;
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                bool ok = false;
-                bool preferAdmin = (vf.second == L"FAT32" || vf.second == L"exFAT" || vf.second == L"FAT");
-                if (preferAdmin) {
-                    ok = tryFlushWithFlags(vf.first, vf.second, L"ADMIN", GENERIC_WRITE, FILE_FLAG_BACKUP_SEMANTICS);
-                } else {
-                    {
-                        ScopedThreadAuthority volAuth;
-                        ok = tryFlushWithFlags(vf.first, vf.second, L"SYSTEM", GENERIC_WRITE, FILE_FLAG_BACKUP_SEMANTICS);
-                    }
-                    if (!ok) {
-                        ok = tryFlushWithFlags(vf.first, vf.second, L"ADMIN", GENERIC_WRITE, FILE_FLAG_BACKUP_SEMANTICS);
-                    }
-                }
+    attempted_out = static_cast<int>(safeVols.size());
 
-                if (ok) parFlushed.fetch_add(1, std::memory_order_relaxed);
+    struct SingleVolCtx {
+        std::wstring volPath;
+        std::wstring fsName;
+        std::atomic<bool> done{false};
+        std::atomic<bool> ok{false};
+    };
+    struct VolThreadArg {
+        std::shared_ptr<SingleVolCtx> ctx;
+    };
+
+    for (const auto& vf : safeVols) {
+        if (g_cleaner_shutdown.load(std::memory_order_relaxed)) break;
+        auto ctx = std::make_shared<SingleVolCtx>();
+        ctx->volPath = vf.first;
+        ctx->fsName = vf.second;
+        auto* arg = new VolThreadArg{ ctx };
+        HANDLE hTh = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+            auto* a = static_cast<VolThreadArg*>(p);
+            auto c = a->ctx;
+            delete a;
+            try {
+                if (g_cleaner_shutdown.load(std::memory_order_relaxed)) {
+                    c->done.store(true, std::memory_order_release);
+                    return 0;
+                }
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                auto& nt = GetNtApi();
+                auto tryFlush = [&](const wchar_t* tokLabel) -> bool {
+                    HANDLE hVol = CreateFileW(c->volPath.c_str(), FILE_WRITE_DATA | SYNCHRONIZE,
+                                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                              nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                    if (hVol == INVALID_HANDLE_VALUE) {
+                        LogEvent(LogLevel::TRACE, L"VOLFLUSH", L"CreateFileW(" + c->volPath + L" FS=" + c->fsName +
+                                 L" Tok=" + tokLabel + L") FAILED GLE=" + std::to_wstring(GetLastError()));
+                        return false;
+                    }
+                    bool okF = false;
+                    if (nt.NtFlushBuffersFile) {
+                        SMM_IO_STATUS_BLOCK isb{};
+                        NTSTATUS_T ntfst = nt.NtFlushBuffersFile(hVol, &isb);
+                        okF = (ntfst == SMM_STATUS_SUCCESS);
+                        LogEvent(LogLevel::TRACE, L"VOLFLUSH", L"NtFlushBuffersFile(" + c->volPath + L" FS=" + c->fsName +
+                                 L" Tok=" + tokLabel + L") NTSTATUS=" + FormatHexStatus(ntfst));
+                    }
+                    if (!okF) {
+                        okF = (FlushFileBuffers(hVol) != 0);
+                        LogEvent(LogLevel::TRACE, L"VOLFLUSH", L"FlushFileBuffers(" + c->volPath + L" Tok=" + tokLabel +
+                                 L") ok=" + (okF ? L"1" : L"0") + L" GLE=" + std::to_wstring(GetLastError()));
+                    }
+                    CloseHandle(hVol);
+                    return okF;
+                };
+                bool res = false;
+                {
+                    ScopedThreadAuthority volAuth;
+                    res = tryFlush(L"SYSTEM");
+                }
+                if (!res && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
+                    res = tryFlush(L"ADMIN");
+                }
+                c->ok.store(res, std::memory_order_release);
             } catch (...) {}
-        });
+            c->done.store(true, std::memory_order_release);
+            return 0;
+        }, arg, 0, nullptr);
+
+        if (!hTh) {
+            delete arg;
+            continue;
+        }
+        DWORD wr = WaitForSingleObject(hTh, 2500);
+        if (wr == WAIT_TIMEOUT) {
+            CancelSynchronousIo(hTh);
+            LogEvent(LogLevel::WARN, L"VOLFLUSH", L"Volume flush timeout (>2500ms) on " + vf.first + L" — cancelled I/O to prevent OS/Explorer hang.");
+            WaitForSingleObject(hTh, 500);
+        } else if (ctx->ok.load(std::memory_order_acquire)) {
+            flushed_out++;
+        }
+        CloseHandle(hTh);
     }
-    for (auto& th : volThreads) if (th.joinable()) th.join();
-    flushed_out = parFlushed.load();
 }
 
 // Compact ALL process heaps (Enhancement #10)
@@ -1961,10 +2087,9 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
              L") standby_freed=" + std::to_wstring(report.standby_freed) + L"B (" + FormatBytes(report.standby_freed) + L") ===");
 
     if (launch_bg_drain && !g_cleaner_shutdown.load(std::memory_order_relaxed)) {
-        static std::atomic<bool> bg_running{false};
         static std::atomic<bool> bg_rerun{false};
         bool exp = false;
-        if (!bg_running.compare_exchange_strong(exp, true)) {
+        if (!g_bg_drain_active.compare_exchange_strong(exp, true, std::memory_order_acq_rel)) {
             bg_rerun.store(true);
             LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"BG_DRAIN already active — coalesced follow-up drain pass.");
         } else {
@@ -1988,14 +2113,14 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
                         Sleep(150);
 
-                        // Anti-Thrash Cooldown Guard (#12): prevent disk-flush storms when user hammers Quick Clean rapidly
+                        // Anti-Thrash Cooldown Guard (#12 / #34): 30s heavy disk-flush cooldown prevents storage/filter storms under repeated cleans
                         uint64_t nowMs = GetTickCount64();
                         uint64_t lastDiskMs = g_last_heavy_disk_flush_ms.load(std::memory_order_relaxed);
-                        bool allowDiskFlush = (lastDiskMs == 0 || (nowMs - lastDiskMs) >= 3000ULL);
+                        bool allowDiskFlush = (lastDiskMs == 0 || (nowMs - lastDiskMs) >= 30000ULL);
                         if (allowDiskFlush) {
                             g_last_heavy_disk_flush_ms.store(nowMs, std::memory_order_relaxed);
                         } else {
-                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"Anti-Thrash cooldown active (<3s since last disk flush) — skipped redundant Registry/VolFlush/Modified storm.");
+                            LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"Anti-Thrash cooldown active (<30s since last disk flush) — skipped redundant Registry/VolFlush/Modified storm.");
                         }
 
                         // Stage 1: CombinePhysicalMemory (RAM-only, ~80ms, zero disk stall)
@@ -2087,10 +2212,10 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                         }
                     } while (bg_rerun.exchange(false) && !g_cleaner_shutdown.load(std::memory_order_relaxed));
                 } catch (...) {}
-                bg_running.store(false);
+                g_bg_drain_active.store(false, std::memory_order_release);
                 return 0;
             }, bj, 0, nullptr);
-            if (hBg) CloseHandle(hBg); else { delete bj; bg_running.store(false); }
+            if (hBg) CloseHandle(hBg); else { delete bj; g_bg_drain_active.store(false, std::memory_order_release); }
         }
     }
     return report;
@@ -3199,6 +3324,20 @@ CompressionStoreTelemetry QueryCompressionStoreTelemetry(uint32_t ws_threshold_m
 bool RunCompressionGovernorTick(uint32_t ws_threshold_mb, double ratio_degrade_pct,
                                 int64_t* freed_out, CompressionStoreTelemetry* telem_out) {
     if (freed_out) *freed_out = 0;
+    // v9.4.1 FIX (#35): Never collide with active CleanMemory or BG_DRAIN (prevents NTSTATUS=0xC0000476)
+    static std::atomic<bool> g_comp_gov_running{false};
+    if (g_clean_in_progress.load(std::memory_order_acquire) || g_bg_drain_active.load(std::memory_order_acquire)) {
+        if (telem_out) {
+            *telem_out = QueryCompressionStoreTelemetry(ws_threshold_mb, ratio_degrade_pct);
+            telem_out->should_trim = false;
+            telem_out->reason = L"Deferred while CleanMemory/BG_DRAIN is active";
+        }
+        return false;
+    }
+    bool expGov = false;
+    if (!g_comp_gov_running.compare_exchange_strong(expGov, true, std::memory_order_acq_rel)) return false;
+    struct GovGuard { ~GovGuard() { g_comp_gov_running.store(false, std::memory_order_release); } } govGuard;
+
     auto telem = QueryCompressionStoreTelemetry(ws_threshold_mb, ratio_degrade_pct);
     if (telem_out) *telem_out = telem;
     if (!telem.available || !telem.should_trim) return false;

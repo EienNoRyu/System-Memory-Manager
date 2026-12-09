@@ -321,6 +321,8 @@ KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs = 60, size_t max_tag
 BatchActionResult  BatchRestartTargets(const std::vector<HandleLeakEntry>& targets, bool inherit_privileges = false);
 BatchActionResult  BatchTerminateTargets(const std::vector<HandleLeakEntry>& targets);
 TargetReclaimPlan  PlanTargetFreeRamReclaim(const KernelLeakSnapshot& snap, uint64_t target_free_bytes);
+bool               IsBgDrainActive();
+bool               IsSafeVolumeForKernelFlush(const std::wstring& fs_name, const std::wstring& dos_device_target, bool has_physical_disk_number);
 void ResetLeakHunterBaseline();
 bool TrimSystemFileCacheOnly();
 ProcessHandleBreakdown QueryProcessHandleBreakdown(DWORD pid, size_t max_closable = 64);

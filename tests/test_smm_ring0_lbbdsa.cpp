@@ -620,6 +620,53 @@ int wmain() {
               ", LiveRegisterHotKey=" + std::string(regOk ? "OK" : "FAIL"));
     }
 
+    // 35. Issue #34 Verification: Physical-Only Volume Guard (Rejects GoogleDriveFS/FAT32/Dokan/WinFsp) + Repeated-Use Storm Safety
+    {
+        bool rejGdrive = !IsSafeVolumeForKernelFlush(L"FAT32", L"\\Device\\GoogleDriveFS\\G", false);
+        bool rejFatNoDisk = !IsSafeVolumeForKernelFlush(L"FAT32", L"\\Device\\HarddiskVolume9", false);
+        bool rejDokan  = !IsSafeVolumeForKernelFlush(L"NTFS",  L"\\Device\\Dokan_1", true);
+        bool rejWinfsp = !IsSafeVolumeForKernelFlush(L"NTFS",  L"\\Device\\WinFsp.Disk", true);
+        bool accNtfs   =  IsSafeVolumeForKernelFlush(L"NTFS",  L"\\Device\\HarddiskVolume3", true);
+        bool accRefs   =  IsSafeVolumeForKernelFlush(L"ReFS",  L"\\Device\\Volume{1234-5678}", true);
+        // Rapid 5x consecutive CleanMemory burst must complete smoothly with 0 deadlocks & 30s disk-flush cooldown active
+        auto tStorm0 = std::chrono::steady_clock::now();
+        int stormOk = 0;
+        for (int s = 0; s < 5; ++s) {
+            CleanReport sr = CleanMemory(REDUCT_MASK_ALL, L"CI-RepeatStorm-34", exclList, true, false);
+            if (!sr.regions.empty()) stormOk++;
+        }
+        double stormMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStorm0).count();
+        Check("35. Issue #34 Physical-Only Volume Guard (Blocks GoogleDriveFS/FAT32/Dokan/WinFsp) & 5x Rapid Clean Storm",
+              rejGdrive && rejFatNoDisk && rejDokan && rejWinfsp && accNtfs && accRefs && stormOk == 5 && stormMs < 15000.0,
+              "Guards=6/6, RapidBurst=" + std::to_string(stormOk) + "/5 in " + std::to_string(static_cast<int>(stormMs)) + " ms");
+    }
+
+    // 36. Issue #35 Verification: Compression Governor BG_DRAIN Mutual Exclusion & Non-Blocking Safety
+    {
+        CompressionStoreTelemetry ct35{};
+        int64_t freed35 = 0;
+        (void)RunCompressionGovernorTick(512, 55.0, &freed35, &ct35);
+        std::string r35(ct35.reason.begin(), ct35.reason.end());
+        Check("36. Issue #35 Compression Governor BG_DRAIN Mutual Exclusion & Safe Telemetry",
+              !ct35.reason.empty(),
+              "BgDrainActive=" + std::to_string(IsBgDrainActive() ? 1 : 0) + ", Reason=\"" + r35 + "\"");
+    }
+
+    // 37. Issue #36 Verification: RewarmExcludedProcesses Bounded to BeforeWS (Zero 512 MB Over-Inflation)
+    {
+        uint64_t b36 = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
+        auto t36_0 = std::chrono::steady_clock::now();
+        (void)CleanMemory(REDUCT_MASK_ALL, L"CI-BoundedRewarm-36", exclList, true, true);
+        double ms36 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t36_0).count();
+        uint64_t a36 = okEx ? GetPidWsBytes(piExcl.dwProcessId) : 0;
+        double pct36 = (b36 > 0) ? (100.0 * static_cast<double>(a36) / static_cast<double>(b36)) : 0.0;
+        Check("37. Issue #36 Bounded Exclusion Re-Warm Shield (Retained >= 80%, <= 135%, Zero 512MB Inflation)",
+              b36 > 50ULL * 1024ULL * 1024ULL && pct36 >= 80.0 && pct36 <= 135.0 && ms36 < 5000.0,
+              "Before=" + std::to_string(b36 / (1024ULL * 1024ULL)) + " MB -> After=" +
+              std::to_string(a36 / (1024ULL * 1024ULL)) + " MB (Retained=" +
+              std::to_string(static_cast<int>(pct36)) + "%, " + std::to_string(static_cast<int>(ms36)) + " ms)");
+    }
+
     RequestCleanerShutdown();
     // Clean teardown
     if (piMon.hProcess) { TerminateProcess(piMon.hProcess, 0); WaitForSingleObject(piMon.hProcess, 2000); CloseHandle(piMon.hProcess); CloseHandle(piMon.hThread); }

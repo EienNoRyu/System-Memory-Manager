@@ -1,3 +1,8 @@
+## v9.4.1 — Critical System Hang/Crash & Repeated-Use Stability Release (Issues #34–#36)
+- **Fixed System Hang/Crash After Repeated Usage (#34):** Added strict physical-backing volume validation (`IsSafeVolumeForKernelFlush` via `QueryDosDeviceW` + `IOCTL_STORAGE_GET_DEVICE_NUMBER`) to skip virtual/FUSE/cloud/Google DriveFS/Dokan/WinFsp/FAT32 mounts during `VOLFLUSH`, switched verified physical NTFS volume flushing to sequential execution with a `2500 ms` per-volume timeout + `CancelSynchronousIo`, raised the `BG_DRAIN` heavy disk-flush anti-thrash cooldown from `3s` to `30s`, and added a `BG_DRAIN` GUI watchdog so Clean buttons never stay permanently stuck.
+- **Fixed Compression Governor UI-Thread Block & `BG_DRAIN` Race (#35):** Offloaded `RunCompressionGovernorTick` from the Win32 `WM_TIMER` GUI main thread onto a lightweight background worker thread and added mutual exclusion with `CleanMemory` / `BG_DRAIN` (eliminating `NTSTATUS=0xC0000476` races).
+- **Fixed Exclusion Shield Working Set Over-Inflation & Foreground Stall (#36):** Bounded `CaptureExcludedHotRanges` and `RewarmExcludedProcesses` tightly to `BeforeWS` (prioritizing `MEM_PRIVATE` ranges and stopping once live WS reaches `>= 98%` of `BeforeWS`), eliminating 512 MB / 711% WS inflation and 4–14s foreground stalls while preserving Hard-WS Exclusion Shield retention.
+
 ## [v9.4.0] - 2026-12-08
 ### Added
 - **Target Free Physical RAM Reclaim Planner (`Tab 7 — Leak Hunter`, Issue #31):**

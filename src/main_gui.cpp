@@ -167,7 +167,7 @@ constexpr int IDC_BTN_LOG_CLEAR     = 1705;
 constexpr int IDC_BTN_LOG_FOLDER    = 1706;
 constexpr int IDC_EDIT_LOGS         = 1707;
 
-// Tab 7: Kernel Pool & Handle Leak Hunter + Apex Toolkit (v9.4.0)
+// Tab 7: Kernel Pool & Handle Leak Hunter + Apex Toolkit (v9.4.1)
 constexpr int IDC_BTN_LEAK_SCAN        = 1801;
 constexpr int IDC_BTN_LEAK_RESET       = 1802;
 constexpr int IDC_BTN_LEAK_RESTART     = 1803;
@@ -316,6 +316,8 @@ struct AppState {
 
     std::atomic<bool> cleaning{false};
     bool     bg_drain_active          = false;
+    uint64_t bg_drain_start_ms        = 0;
+    std::atomic<bool> comp_gov_busy{false};
     bool     clean_ui_active          = false;
     uint32_t active_clean_mask        = 0;
     int      reg_clean_state[10]      = {};
@@ -687,7 +689,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v9.4.0 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v9.4.1 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -1053,6 +1055,7 @@ void StartAsyncClean(uint32_t mask, const std::wstring& source, bool is_manual) 
                             (mask & REDUCT_REGISTRY_CACHE) || (mask & REDUCT_MODIFIED_FILE_CACHE)));
     g.clean_ui_active   = true;
     g.bg_drain_active   = expectsBgDrain;
+    g.bg_drain_start_ms = expectsBgDrain ? GetTickCount64() : 0;
     g.active_clean_mask = mask;
     for (int i = 0; i < 10; ++i) { g.reg_clean_state[i] = 0; g.reg_start_ms[i] = 0; }
     SetTimer(g.hwnd, TIMER_CLEAN_COUNTDOWN, 100, nullptr);
@@ -3410,7 +3413,7 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v9.4.0", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v9.4.1", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = (rc.right < 1180) ? RECT{ 232, 13, 386, 39 } : RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -4130,7 +4133,7 @@ void LayoutControls(HWND hwnd) {
     place(g.btnLogClear,    w - 154, 156, 140, 28);
     place(g.editLogs,       14,      194, w - 28, h - 224);
 
-    // Tab 7: RAM Analyzer & Leak Hunter + Live Graphs + Apex Toolkit (v9.4.0)
+    // Tab 7: RAM Analyzer & Leak Hunter + Live Graphs + Apex Toolkit (v9.4.1)
     int lx = 14;
     auto putT7 = [&](HWND hw, int bw) { place(hw, lx, 156, bw, 28); lx += bw + 4; };
     putT7(g.btnLeakScan,         68);
@@ -4404,7 +4407,7 @@ void CreateUI(HWND hwnd) {
     SetWindowTheme(g.editLogs, L"DarkMode_Explorer", nullptr);
     setFont(g.editLogs, g.hFontMono);
 
-    // Tab 7: RAM Analyzer & Leak Hunter + Live Graphs + Apex Toolkit (v9.4.0)
+    // Tab 7: RAM Analyzer & Leak Hunter + Live Graphs + Apex Toolkit (v9.4.1)
     g.btnLeakScan         = mkBtn(L"Scan",           IDC_BTN_LEAK_SCAN,          false);
     g.btnLeakSort         = mkBtn(L"Sort: Phys RAM", IDC_BTN_LEAK_SORT,          false);
     g.btnLeakHandles      = mkBtn(L"Inspect Hnd",    IDC_BTN_LEAK_HANDLES,       false);
@@ -4481,7 +4484,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g.hist_gpu.push_back(0.0);
         g.hist_page.push_back(g.stats.page_pct);
 
-        // v9.4.0 FIX (#20): Offload slow GPU_PDH init (1.3-3.4s) & initial 400-process scan (0.7-3.5s)
+        // v9.4.1 FIX (#20): Offload slow GPU_PDH init (1.3-3.4s) & initial 400-process scan (0.7-3.5s)
         // to an async background thread so the GUI window appears in < 250 ms!
         HANDLE hWarm = CreateThread(nullptr, 0, [](LPVOID pHwnd) -> DWORD {
             HWND target = static_cast<HWND>(pHwnd);
@@ -4776,12 +4779,39 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g.active_profile.effective_interval_sec = g.cfg.auto_clean_interval_sec;
             }
 
-            // Apex #5: Memory Compression Store Auto-Governor (15s cadence, skipped while Gaming pauses periodic cleans)
-            if (g.cfg.comp_governor_enabled && !g.cleaning.load() && !g.active_profile.pause_periodic_clean &&
+            // v9.4.1 FIX (#34): BG_DRAIN UI Watchdog — guarantees buttons never stay permanently stuck
+            if (g.bg_drain_active && !g.cleaning.load() && g.bg_drain_start_ms > 0) {
+                uint64_t bgAge = nowMs - g.bg_drain_start_ms;
+                if ((bgAge >= 12000ULL && !IsBgDrainActive()) || bgAge >= 25000ULL) {
+                    LogEvent(LogLevel::WARN, L"WATCHDOG", L"BG_DRAIN UI watchdog triggered after " + std::to_wstring(bgAge) + L" ms — restoring interactive Clean controls.");
+                    PostMessageW(hwnd, WM_BG_DRAIN_DONE, 0, 0);
+                }
+            }
+
+            // Apex #5 + v9.4.1 FIX (#35): Non-blocking background Memory Compression Store Auto-Governor
+            // Never blocks the Win32 GUI main thread and never collides with active CleanMemory or BG_DRAIN.
+            if (g.cfg.comp_governor_enabled && !g.cleaning.load() && !g.bg_drain_active && !IsBgDrainActive() &&
+                !g.comp_gov_busy.load(std::memory_order_acquire) && !g.active_profile.pause_periodic_clean &&
                 (g.last_comp_gov_ms == 0 || (nowMs - g.last_comp_gov_ms) >= 15000ULL)) {
                 g.last_comp_gov_ms = nowMs;
-                int64_t govFreed = 0;
-                RunCompressionGovernorTick(g.cfg.comp_governor_ws_mb, static_cast<double>(g.cfg.comp_governor_ratio_pct), &govFreed, nullptr);
+                bool expGovUi = false;
+                if (g.comp_gov_busy.compare_exchange_strong(expGovUi, true, std::memory_order_acq_rel)) {
+                    struct GovUiJob { uint32_t ws_mb; double ratio_pct; };
+                    auto* gj = new GovUiJob{ g.cfg.comp_governor_ws_mb, static_cast<double>(g.cfg.comp_governor_ratio_pct) };
+                    HANDLE hGov = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+                        auto* j = static_cast<GovUiJob*>(p);
+                        uint32_t wsMb = j->ws_mb; double rPct = j->ratio_pct; delete j;
+                        try {
+                            if (!g_shutting_down.load(std::memory_order_relaxed)) {
+                                int64_t govFreed = 0;
+                                RunCompressionGovernorTick(wsMb, rPct, &govFreed, nullptr);
+                            }
+                        } catch (...) {}
+                        g.comp_gov_busy.store(false, std::memory_order_release);
+                        return 0;
+                    }, gj, 0, nullptr);
+                    if (hGov) CloseHandle(hGov); else { delete gj; g.comp_gov_busy.store(false, std::memory_order_release); }
+                }
             }
 
             bool skipFs = g.cfg.skip_fullscreen_game && IsFullscreenAppActive();
@@ -4882,7 +4912,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CLEAN_COMPLETE: {
         bool waitingBg = (wParam != 0) && g.bg_drain_active;
-        // v9.4.0 FIX (#15): Keep Quick Clean / Clean Memory buttons DISABLED while BG_DRAIN is still
+        // v9.4.1 FIX (#15): Keep Quick Clean / Clean Memory buttons DISABLED while BG_DRAIN is still
         // actively draining Modified Pages / Registry / Volumes / Combine Lists — only re-enable on WM_BG_DRAIN_DONE!
         if (!waitingBg) {
             EnableWindow(g.btnQuickClean, TRUE); EnableWindow(g.btnRunClean, TRUE);
@@ -4891,6 +4921,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             UpdateCleanButtonLabels();
             g.clean_ui_active = false;
             g.bg_drain_active = false;
+            g.bg_drain_start_ms = 0;
             KillTimer(hwnd, TIMER_CLEAN_COUNTDOWN);
         } else {
             EnableWindow(g.btnQuickClean, FALSE); EnableWindow(g.btnRunClean, FALSE);
@@ -4911,7 +4942,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v9.4.0", msgB);
+                UpdateTrayIcon(L"System Memory Manager v9.4.1", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -4931,6 +4962,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_BG_DRAIN_DONE: {
         g.bg_drain_active = false;
+        g.bg_drain_start_ms = 0;
         if (!g.cleaning.load()) {
             g.clean_ui_active = false;
             KillTimer(hwnd, TIMER_CLEAN_COUNTDOWN);
@@ -5748,7 +5780,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             uint32_t cd = static_cast<uint32_t>(std::max(5, _wtoi(cBuf)));
             auto selIdx = GetSelectedMonitoredIndices();
             if (selIdx.size() > 1) {
-                // v9.4.0 FIX: Bulk update Threshold & Cooldown for ALL checked/selected monitored processes!
+                // v9.4.1 FIX: Bulk update Threshold & Cooldown for ALL checked/selected monitored processes!
                 for (int idx : selIdx) {
                     if (idx >= 0 && static_cast<size_t>(idx) < g.cfg.monitored.size()) {
                         g.cfg.monitored[idx].threshold_mb = mb;
@@ -5845,7 +5877,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v9.4.0", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v9.4.1", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -5975,7 +6007,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v9.4.0 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v9.4.1 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr
