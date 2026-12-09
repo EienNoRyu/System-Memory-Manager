@@ -1,3 +1,12 @@
+## [v9.3.0] — 2026-12-08 (RAM Analyzer, Live Interactive Graphs, Terminate & Batch Restart)
+### Added
+- **Accurate Per-Process Physical RAM Analyzer & Sort Toggle (#27):** Tab 7 now analyzes and displays each process's exact Physical RAM (`WorkingSetSize`), Private Working Set, and `% of Total Physical RAM` alongside Handles and NonPaged Pool, with a one-click `Sort: Phys RAM` / `Sort: Handles` toggle.
+- **Live 3-Card Interactive Graph Panel in Tab 7 (#28):** Added a live GDI+ visual dashboard directly above the Leak Hunter tables displaying (1) Physical RAM Composition stacked breakdown (Apps, NonPaged, Paged, Compression, Modified, Standby, Free), (2) Top 6 Physical RAM Consumers clickable horizontal bar chart (clicking any bar highlights that process in the table), and (3) Top 6 Kernel Pool Tags & `.sys` Drivers bar chart.
+- **Single-Way `Terminate` Button (#29):** Added a dedicated `Terminate` action with confirmation and strict `IsProtectedSystemProcess` guards to immediately kill selected/checked bloated processes and reclaim their Physical RAM without restarting them.
+- **Multi-Select Checkboxes & `Batch Restart` (#30):** Enabled `LVS_EX_CHECKBOXES` on the Tab 7 process table and added `Batch Restart` (`BatchRestartTargets`) so users can check multiple leaking/high-RAM apps and recycle all of them in one click (automatically performing safe service-aware restarts for `svchost.exe` hosts).
+
+---
+
 ## [v9.2.0] — 2026-12-08 (Apex Toolkit Edition)
 ### Added
 - **Per-Process Handle-Type Breakdown & Safe Orphan-Handle Closer (#22):** Extended Tab 7 (Leak Hunter) with `SystemExtendedHandleInformation (0x40)` + `NtQueryObject(ObjectTypeInformation)` to display exact per-process handle type counts (`File`, `Event`, `Section`, `Key`, `ALPC Port`, etc.), plus an opt-in surgical closer (`DUPLICATE_CLOSE_SOURCE`) for non-critical, non-inherited handles with strict protected-OS and critical-handle guards (`Inspect Handles` & `Close Stale Hnd` buttons).

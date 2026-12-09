@@ -206,25 +206,44 @@ struct PoolTagEntry {
 };
 
 struct HandleLeakEntry {
-    DWORD        pid            = 0;
+    DWORD        pid                 = 0;
     std::wstring name;
     std::wstring exe_path;
-    uint32_t     handle_count   = 0;
-    int32_t      handle_delta   = 0;
-    double       handles_per_min = 0.0;
-    uint64_t     nonpaged_pool  = 0;
-    uint64_t     paged_pool     = 0;
-    uint64_t     private_bytes  = 0;
-    bool         is_protected   = false;
+    uint32_t     handle_count        = 0;
+    int32_t      handle_delta        = 0;
+    double       handles_per_min     = 0.0;
+    uint64_t     working_set         = 0; // Accurate Physical RAM resident in process
+    uint64_t     private_working_set = 0; // Private Physical RAM unique to process
+    double       phys_ram_pct        = 0.0;
+    uint64_t     nonpaged_pool       = 0;
+    uint64_t     paged_pool          = 0;
+    uint64_t     private_bytes       = 0;
+    bool         is_protected        = false;
     std::vector<std::wstring> hosted_services;
 };
 
 struct KernelLeakSnapshot {
     uint64_t total_handles         = 0;
+    uint64_t phys_total_bytes      = 0;
+    uint64_t phys_used_bytes       = 0;
+    uint64_t standby_bytes         = 0;
+    uint64_t modified_bytes        = 0;
+    uint64_t free_bytes            = 0;
+    uint64_t comp_ws_bytes         = 0;
+    uint64_t sum_proc_private_ws   = 0;
     uint64_t kernel_paged_bytes    = 0;
     uint64_t kernel_nonpaged_bytes = 0;
     std::vector<HandleLeakEntry> top_handle_procs;
     std::vector<PoolTagEntry>    top_pool_tags;
+};
+
+struct BatchActionResult {
+    uint32_t     succeeded          = 0;
+    uint32_t     skipped_protected  = 0;
+    uint32_t     failed             = 0;
+    uint64_t     reclaimed_ws_bytes = 0;
+    std::vector<DWORD> new_pids;
+    std::wstring summary;
 };
 
 // Apex #1: Per-Process Handle-Type Breakdown & Safe Orphan-Handle Closer
@@ -282,7 +301,9 @@ struct CompressionStoreTelemetry {
     std::wstring reason;
 };
 
-KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs = 60, size_t max_tags = 60);
+KernelLeakSnapshot QueryKernelLeakSnapshot(size_t max_procs = 60, size_t max_tags = 60, bool sort_by_phys_ram = true);
+BatchActionResult  BatchRestartTargets(const std::vector<HandleLeakEntry>& targets, bool inherit_privileges = false);
+BatchActionResult  BatchTerminateTargets(const std::vector<HandleLeakEntry>& targets);
 void ResetLeakHunterBaseline();
 bool TrimSystemFileCacheOnly();
 ProcessHandleBreakdown QueryProcessHandleBreakdown(DWORD pid, size_t max_closable = 64);
