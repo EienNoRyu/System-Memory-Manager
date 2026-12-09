@@ -1117,7 +1117,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
 
     // 1. Combine Memory Lists (0x020) — deferred to background in Fast 1s Mode so clean finishes in ~1s!
     if ((mask & REDUCT_COMBINE_MEMORY_LISTS) && !fast_1s_mode) {
-        notifyReg(5, 1);
+        notifyReg(9, 1);
         auto t0 = std::chrono::steady_clock::now();
         RegionResult rr{};
         rr.mask = REDUCT_COMBINE_MEMORY_LISTS;
@@ -1134,14 +1134,14 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                 : (L"NTSTATUS " + FormatHexStatus(rr.ntstatus));
         }
         rr.elapsed_ms = ElapsedMs(t0);
-        notifyReg(5, 2, rr.elapsed_ms);
+        notifyReg(9, 2, rr.elapsed_ms);
         AppendLog(L"  [CombineLists] " + rr.detail);
         report.regions.push_back(std::move(rr));
     }
 
     // 2. Compression Store Cache (0x100) — FIXED: MemCompressionInfoRequest(22)=Query, SystemStoreTrimRequest(21)=NtSetSystemInformation!
     if (mask & REDUCT_COMPRESSION_STORE) {
-        notifyReg(8, 1);
+        notifyReg(0, 1);
         auto t0 = std::chrono::steady_clock::now();
         MemoryStats s0 = QueryMemoryStats();
         RegionResult rr{};
@@ -1234,7 +1234,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
         MemoryStats s1 = QueryMemoryStats();
         rr.elapsed_ms  = ElapsedMs(t0);
         rr.freed_bytes = static_cast<int64_t>(s0.phys_used) - static_cast<int64_t>(s1.phys_used);
-        notifyReg(8, 2, rr.elapsed_ms);
+        notifyReg(0, 2, rr.elapsed_ms);
         AppendLog(L"  [CompressionStore] " + rr.detail + L" freed=" + FormatBytes(rr.freed_bytes));
         report.regions.push_back(std::move(rr));
     }
@@ -1272,7 +1272,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
 
     // 4. Registry Cache (0x040)
     if (mask & REDUCT_REGISTRY_CACHE) {
-        notifyReg(6, 1);
+        notifyReg(2, 1);
         auto t0 = std::chrono::steady_clock::now();
         MemoryStats s0 = QueryMemoryStats();
         RegionResult rr{};
@@ -1288,14 +1288,14 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
         rr.elapsed_ms  = ElapsedMs(t0);
         rr.freed_bytes = static_cast<int64_t>(s0.phys_used) - static_cast<int64_t>(s1.phys_used);
         rr.detail = rr.success ? L"Reconciled and flushed registry cache" : (L"NTSTATUS " + FormatHexStatus(rr.ntstatus));
-        notifyReg(6, 2, rr.elapsed_ms);
+        notifyReg(2, 2, rr.elapsed_ms);
         AppendLog(L"  [RegistryCache] " + rr.detail);
         report.regions.push_back(std::move(rr));
     }
 
     // 5. Working Sets (0x001) — Ring-0 MemoryEmptyWorkingSets (fast ~150ms); skip redundant 440-proc loop when Ring-0 succeeds & no exclusions!
     if (mask & REDUCT_WORKING_SET) {
-        notifyReg(0, 1);
+        notifyReg(3, 1);
         auto t0 = std::chrono::steady_clock::now();
         MemoryStats s0 = QueryMemoryStats();
         RegionResult rr{};
@@ -1416,14 +1416,14 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
         rr.detail = (trimmed > 0)
             ? (L"Ring-0=" + FormatHexStatus(kst) + L" + Trimmed " + std::to_wstring(trimmed) + L" procs (" + std::to_wstring(skipped) + L" excluded)")
             : (L"Ring-0 MemoryEmptyWorkingSets OK (0x00000000)");
-        notifyReg(0, 2, rr.elapsed_ms);
+        notifyReg(3, 2, rr.elapsed_ms);
         AppendLog(L"  [WorkingSet] " + rr.detail + L" freed=" + FormatBytes(rr.freed_bytes));
         report.regions.push_back(std::move(rr));
     }
 
     // 6. Modified Page List (0x010) — in Fast 1s Mode, dispatched asynchronously right after Standby purge so UI completes in ~1s while ModPF drains in background!
     if ((mask & REDUCT_MODIFIED_LIST) && !fast_1s_mode) {
-        notifyReg(4, 1);
+        notifyReg(8, 1);
         auto t0 = std::chrono::steady_clock::now();
         MemoryStats s0 = QueryMemoryStats();
         RegionResult rr{};
@@ -1440,14 +1440,14 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
         rr.elapsed_ms  = ElapsedMs(t0);
         rr.freed_bytes = static_cast<int64_t>(s0.modified_bytes) - static_cast<int64_t>(s1.modified_bytes);
         rr.detail = rr.success ? L"Flushed modified page list to standby" : (L"NTSTATUS " + FormatHexStatus(rr.ntstatus));
-        notifyReg(4, 2, rr.elapsed_ms);
+        notifyReg(8, 2, rr.elapsed_ms);
         AppendLog(L"  [ModifiedPageList] " + rr.detail + L" moved=" + FormatBytes(rr.freed_bytes));
         report.regions.push_back(std::move(rr));
     }
 
     // 7. Modified File Cache (0x080) — FIXED: Revert to Admin process token for raw NTFS volume FlushFileBuffers!
     if (mask & REDUCT_MODIFIED_FILE_CACHE) {
-        notifyReg(7, 1);
+        notifyReg(4, 1);
         auto t0 = std::chrono::steady_clock::now();
         MemoryStats s0 = QueryMemoryStats();
         RegionResult rr{};
@@ -1521,7 +1521,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
         rr.elapsed_ms  = ElapsedMs(t0);
         rr.freed_bytes = static_cast<int64_t>(s0.modified_bytes) - static_cast<int64_t>(s1.modified_bytes);
         rr.detail = L"Flushed " + std::to_wstring(flushed) + L"/" + std::to_wstring(attempted) + L" fixed volume(s)";
-        notifyReg(7, 2, rr.elapsed_ms);
+        notifyReg(4, 2, rr.elapsed_ms);
         AppendLog(L"  [ModifiedFileCache] " + rr.detail);
         report.regions.push_back(std::move(rr));
     }
@@ -1529,8 +1529,8 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
     // 8. Standby List All Priorities 0-7 (0x008)
     bool full_standby_ok = false;
     if (mask & REDUCT_STANDBY_LIST) {
-        notifyReg(3, 1);
-        if (mask & REDUCT_STANDBY_PRIORITY0_LIST) notifyReg(2, 1);
+        notifyReg(5, 1);
+        if (mask & REDUCT_STANDBY_PRIORITY0_LIST) notifyReg(6, 1);
         auto t0 = std::chrono::steady_clock::now();
         MemoryStats s0 = QueryMemoryStats();
         RegionResult rr{};
@@ -1548,15 +1548,15 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
         rr.elapsed_ms  = ElapsedMs(t0);
         rr.freed_bytes = static_cast<int64_t>(s0.standby_bytes) - static_cast<int64_t>(s1.standby_bytes);
         rr.detail = rr.success ? L"Purged standby list priorities 0-7" : (L"NTSTATUS " + FormatHexStatus(rr.ntstatus));
-        notifyReg(3, 2, rr.elapsed_ms);
-        if (mask & REDUCT_STANDBY_PRIORITY0_LIST) notifyReg(2, 2, rr.elapsed_ms);
+        notifyReg(5, 2, rr.elapsed_ms);
+        if (mask & REDUCT_STANDBY_PRIORITY0_LIST) notifyReg(6, 2, rr.elapsed_ms);
         AppendLog(L"  [StandbyListAll] " + rr.detail + L" purged=" + FormatBytes(rr.freed_bytes));
         report.regions.push_back(std::move(rr));
     }
 
     // 9. Standby List Priority 0 (0x004)
     if ((mask & REDUCT_STANDBY_PRIORITY0_LIST) && !full_standby_ok) {
-        notifyReg(2, 1);
+        notifyReg(6, 1);
         auto t0 = std::chrono::steady_clock::now();
         MemoryStats s0 = QueryMemoryStats();
         RegionResult rr{};
@@ -1571,7 +1571,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
         rr.elapsed_ms  = ElapsedMs(t0);
         rr.freed_bytes = static_cast<int64_t>(s0.standby_bytes) - static_cast<int64_t>(s1.standby_bytes);
         rr.detail = rr.success ? L"Purged priority-0 standby pages" : (L"NTSTATUS " + FormatHexStatus(rr.ntstatus));
-        notifyReg(2, 2, rr.elapsed_ms);
+        notifyReg(6, 2, rr.elapsed_ms);
         AppendLog(L"  [StandbyListP0] " + rr.detail);
         report.regions.push_back(std::move(rr));
     }
@@ -1579,7 +1579,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
     // 10. Virtual RAM Final Fast Sweep (0x200) — compacts process heap; BG_DRAIN launches AFTER POST-SNAPSHOT to avoid ~900 ms lock stall!
     bool launch_bg_drain = false;
     if (mask & REDUCT_VIRTUAL_RAM) {
-        notifyReg(9, 1);
+        notifyReg(7, 1);
         auto t0 = std::chrono::steady_clock::now();
         MemoryStats s0 = QueryMemoryStats();
         RegionResult rr{};
@@ -1596,7 +1596,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
         rr.elapsed_ms  = ElapsedMs(t0);
         rr.freed_bytes = static_cast<int64_t>(s0.page_used) - static_cast<int64_t>(s1.page_used);
         rr.detail      = L"Completed final Standby + Process Heap sweep";
-        notifyReg(9, 2, rr.elapsed_ms);
+        notifyReg(7, 2, rr.elapsed_ms);
         AppendLog(L"  [VirtualRAM] " + rr.detail);
         report.regions.push_back(std::move(rr));
     }
@@ -1641,7 +1641,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                         // Drains the second wave of MemCompression + Modified Pagefile pages created by MemoryEmptyWorkingSets!
                         uint64_t prevMod = QueryMemoryStats().modified_bytes;
                         auto tMod0 = std::chrono::steady_clock::now();
-                        if (m & REDUCT_MODIFIED_LIST) bgNotify(4, 1);
+                        if (m & REDUCT_MODIFIED_LIST) bgNotify(8, 1);
                         for (int dp = 0; dp < 3; ++dp) {
                             if (m & REDUCT_COMPRESSION_STORE) {
                                 int cp = 0; SIZE_T cpages = 0; DWORD cpid = 0; NTSTATUS_T cst = 0;
@@ -1664,10 +1664,10 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                             if (dp > 0 && curMod + (32ULL * 1024 * 1024) >= prevMod) break; // Diminishing returns
                             prevMod = curMod;
                         }
-                        if (m & REDUCT_MODIFIED_LIST) bgNotify(4, 2, ElapsedMs(tMod0));
+                        if (m & REDUCT_MODIFIED_LIST) bgNotify(8, 2, ElapsedMs(tMod0));
                         if (m & REDUCT_COMBINE_MEMORY_LISTS) {
                             auto tCb0 = std::chrono::steady_clock::now();
-                            bgNotify(5, 1);
+                            bgNotify(9, 1);
                             SMM_MEMORY_COMBINE_INFORMATION_EX cb{};
                             LogEvent(LogLevel::TRACE, L"BG_DRAIN", L">> TX [Async] NtSetSystemInformation(Class=0x82 CombinePhysicalMemory)");
                             NTSTATUS_T stc = ntBg.NtSetSystemInformation(SystemCombinePhysicalMemoryInformation, &cb, sizeof(cb));
@@ -1678,7 +1678,7 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
                                 NTSTATUS_T st4b = ntBg.NtSetSystemInformation(SystemMemoryListInformation, &c4b, sizeof(c4b));
                                 LogEvent(LogLevel::TRACE, L"BG_DRAIN", L"<< RX [Async Post-Combine] MemoryPurgeStandbyList NTSTATUS=" + FormatHexStatus(st4b));
                             }
-                            bgNotify(5, 2, ElapsedMs(tCb0));
+                            bgNotify(9, 2, ElapsedMs(tCb0));
                         }
                     }
                     MemoryStats postBg = QueryMemoryStats();

@@ -1,6 +1,6 @@
 @echo off
 setlocal
-echo Building SystemMemoryManager.exe v8.1 (Pure C++23 x64, Static Standalone)...
+echo Building SystemMemoryManager.exe v8.2 (Pure C++23 x64, Static Standalone)...
 windres res\app.rc -O coff -o res\app.res
 if errorlevel 1 goto :err
 g++ -O2 -std=c++23 -Wall -Wextra -Wno-cast-function-type -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 ^

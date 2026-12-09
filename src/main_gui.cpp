@@ -189,16 +189,17 @@ struct RegionMeta {
 };
 
 static const RegionMeta kRegions[10] = {
-    { REDUCT_WORKING_SET,            L"Working set (Empty process + system working sets)",     L"[Working Set]",  L"0x001 | MemoryEmptyWorkingSets (2)",    COL_GREEN_LT },
-    { REDUCT_SYSTEM_FILE_CACHE,      L"System file cache (System working set)",                L"[File Cache]",   L"0x002 | SystemFileCacheInfoEx (0x51)",  COL_GREEN_LT },
-    { REDUCT_STANDBY_PRIORITY0_LIST, L"Standby list (Priority 0 / Low-priority only)",         L"[Standby P0]",   L"0x004 | PurgeLowPriorityStandby (5)",   COL_GREEN_LT },
-    { REDUCT_STANDBY_LIST,           L"Standby list* (All Priorities 0-7)",                    L"[Standby All]",  L"0x008 | MemoryPurgeStandbyList (4)",    COL_GREEN_LT },
-    { REDUCT_MODIFIED_LIST,          L"Modified page list* (Flush pre-existing dirty pages)",  L"[Modified List]",L"0x010 | MemoryFlushModifiedList (3)",   COL_GREEN_LT },
-    { REDUCT_COMBINE_MEMORY_LISTS,   L"Combine memory lists (Deduplicate identical pages)",    L"[Page Combine]", L"0x020 | CombinePhysicalMemory (0x82)",  COL_GREEN_LT },
-    { REDUCT_REGISTRY_CACHE,         L"Registry cache (Flush in-memory hives)",                L"[Registry]",     L"0x040 | RegistryReconciliation (0x9B)", COL_GREEN_LT },
-    { REDUCT_MODIFIED_FILE_CACHE,    L"Modified file cache (Flush volume buffers)",            L"[Volume Flush]", L"0x080 | FlushFileBuffers",              COL_GREEN_LT },
-    { REDUCT_COMPRESSION_STORE,      L"Compression store cache (Store Manager)",               L"[Compression]",  L"0x100 | SystemStoreInfo (0x6D)",        COL_GREEN_LT },
-    { REDUCT_VIRTUAL_RAM,            L"Virtual RAM (pagefile.sys - Final Fast Sweep)",         L"[Virtual RAM]",  L"0x200 | Standby + Heap Sweep",          COL_PURPLE   }
+    // Ordered strictly in exact chronological execution sequence (1 -> 10 top-to-bottom waterfall)
+    { REDUCT_COMPRESSION_STORE,      L"1. Compression store cache (Store Manager)",            L"[Compression]",  L"0x100 | SystemStoreInfo (0x6D)",        COL_GREEN_LT }, // 0
+    { REDUCT_SYSTEM_FILE_CACHE,      L"2. System file cache (System working set)",             L"[File Cache]",   L"0x002 | SystemFileCacheInfoEx (0x51)",  COL_GREEN_LT }, // 1
+    { REDUCT_REGISTRY_CACHE,         L"3. Registry cache (Flush in-memory hives)",             L"[Registry]",     L"0x040 | RegistryReconciliation (0x9B)", COL_GREEN_LT }, // 2
+    { REDUCT_WORKING_SET,            L"4. Working set (Empty process + system working sets)",  L"[Working Set]",  L"0x001 | MemoryEmptyWorkingSets (2)",    COL_GREEN_LT }, // 3
+    { REDUCT_MODIFIED_FILE_CACHE,    L"5. Modified file cache (Flush volume buffers)",         L"[Volume Flush]", L"0x080 | FlushFileBuffers",              COL_GREEN_LT }, // 4
+    { REDUCT_STANDBY_LIST,           L"6. Standby list* (All Priorities 0-7)",                 L"[Standby All]",  L"0x008 | MemoryPurgeStandbyList (4)",    COL_GREEN_LT }, // 5
+    { REDUCT_STANDBY_PRIORITY0_LIST, L"7. Standby list (Priority 0 / Low-priority only)",      L"[Standby P0]",   L"0x004 | PurgeLowPriorityStandby (5)",   COL_GREEN_LT }, // 6
+    { REDUCT_VIRTUAL_RAM,            L"8. Virtual RAM (pagefile.sys - Final Fast Sweep)",      L"[Virtual RAM]",  L"0x200 | Standby + Heap Sweep",          COL_PURPLE   }, // 7
+    { REDUCT_MODIFIED_LIST,          L"9. Modified page list* (Flush dirty pages)",            L"[Modified List]",L"0x010 | MemoryFlushModifiedList (3)",   COL_GREEN_LT }, // 8
+    { REDUCT_COMBINE_MEMORY_LISTS,   L"10. Combine memory lists (Deduplicate identical pages)",L"[Page Combine]", L"0x020 | CombinePhysicalMemory (0x82)",  COL_GREEN_LT }  // 9
 };
 
 struct TrayPreset {
@@ -274,7 +275,7 @@ struct AppState {
     uint32_t active_clean_mask        = 0;
     int      reg_clean_state[10]      = {};
     ULONGLONG reg_start_ms[10]        = {};
-    double   reg_ema_ms[10]           = { 1100.0, 80.0, 250.0, 950.0, 6500.0, 1200.0, 180.0, 650.0, 280.0, 100.0 };
+    double   reg_ema_ms[10]           = { 280.0, 80.0, 180.0, 1100.0, 650.0, 950.0, 250.0, 100.0, 6500.0, 1200.0 };
     SRWLOCK     report_lock = SRWLOCK_INIT;
     CleanReport last_report{};
     bool        has_report = false;
@@ -588,7 +589,7 @@ void UpdateTrayIcon(const std::wstring& balloonTitle = L"", const std::wstring& 
     g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g.nid.uCallbackMessage = WM_TRAYICON; g.nid.hIcon = g.hTrayIcon;
 
-    std::wstring tip = L"System Memory Manager v8.1 | RAM: " + FormatPercent(g.stats.phys_pct) +
+    std::wstring tip = L"System Memory Manager v8.2 | RAM: " + FormatPercent(g.stats.phys_pct) +
                        L" (" + FormatBytes(static_cast<int64_t>(g.stats.phys_avail)) + L" Free)";
     wcsncpy(g.nid.szTip, tip.c_str(), 127); g.nid.szTip[127] = L'\0';
 
@@ -1668,23 +1669,23 @@ void HandleDrawItem(const DRAWITEMSTRUCT* dis) {
                 double denom = (g.stats.phys_total > 0) ? static_cast<double>(g.stats.phys_total) : 1.0;
                 uint64_t valBytes = 0;
                 switch (ridx) {
-                case 0: {
+                case 0: valBytes = g.stats.comp_compressed > 0 ? g.stats.comp_compressed : g.stats.comp_ws_bytes; break;
+                case 1: valBytes = g.stats.cache_bytes; break;
+                case 2: valBytes = g.stats.kernel_paged; break;
+                case 3: {
                     uint64_t sub = g.stats.modified_bytes + g.stats.cache_bytes + g.stats.comp_compressed;
                     valBytes = (g.stats.phys_used > sub) ? (g.stats.phys_used - sub) : 0;
                     break;
                 }
-                case 1: valBytes = g.stats.cache_bytes; break;
-                case 2: valBytes = g.stats.standby_prio[0]; break;
-                case 3: valBytes = g.stats.standby_bytes; break;
                 case 4: valBytes = g.stats.modified_bytes; break;
-                case 5: valBytes = g.stats.phys_used; break;
-                case 6: valBytes = g.stats.kernel_paged; break;
-                case 7: valBytes = g.stats.modified_bytes; break;
-                case 8: valBytes = g.stats.comp_compressed > 0 ? g.stats.comp_compressed : g.stats.comp_ws_bytes; break;
-                case 9:
+                case 5: valBytes = g.stats.standby_bytes; break;
+                case 6: valBytes = g.stats.standby_prio[0]; break;
+                case 7:
                     valBytes = g.stats.page_used;
                     denom = (g.stats.page_total > 0) ? static_cast<double>(g.stats.page_total) : denom;
                     break;
+                case 8: valBytes = g.stats.modified_bytes; break;
+                case 9: valBytes = g.stats.phys_used; break;
                 }
                 fillRatio = std::clamp(static_cast<double>(valBytes) / denom, 0.0, 1.0);
                 barTxt = FormatBytes(static_cast<int64_t>(valBytes)) + L" (" + FormatPercent(fillRatio * 100.0, 0) + L")";
@@ -2401,7 +2402,7 @@ void PaintWindow(HWND hwnd) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ of = SelectObject(mem, g.hFontTitle); SetTextColor(mem, COL_BLUE_LT);
     RECT rTitle{ 14, 12, 282, 40 };
-    DrawTextW(mem, L"System Memory Manager v8.1", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem, L"System Memory Manager v8.2", -1, &rTitle, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
     g.rcAuthPill = RECT{ 286, 13, 448, 39 };
     COLORREF pillBg, pillBr, pillFg; std::wstring pillTxt;
@@ -3515,7 +3516,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.last_clean_was_manual && g.cfg.show_tray_balloon) {
                 std::wstring msgB = L"Freed " + FormatBytes(repCopy.phys_freed) + L" Physical RAM | Standby Purged: " +
                                     FormatBytes(repCopy.standby_freed) + L" (" + std::to_wstring(static_cast<int>(repCopy.total_ms)) + L" ms)";
-                UpdateTrayIcon(L"System Memory Manager v8.1", msgB);
+                UpdateTrayIcon(L"System Memory Manager v8.2", msgB);
             }
             if (g.last_clean_was_manual && g.cfg.show_manual_popup)
                 MessageBoxW(hwnd, text.c_str(), L"Clean Memory - Execution Report", MB_OK | MB_ICONINFORMATION);
@@ -4149,7 +4150,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.last_autoclean_ms     = GetTickCount64();
             ApplyRefreshTimer(hwnd);
             SaveAppConfig(g.cfg); UpdateTrayIcon(); SyncGlobalHotkey(hwnd);
-            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.1", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"All settings saved to config.ini.", L"System Memory Manager v8.2", MB_OK | MB_ICONINFORMATION);
         } else if (id == IDC_BTN_LOG_REFRESH) RefreshFilteredLogs();
         else if (id == IDC_BTN_LOG_CLEAR)     { ClearLogFile(); SetWindowTextW(g.editLogs, L"Log cleared."); }
         else if (id == IDM_TRAY_SHOW)         ToggleWindowShowHide(hwnd);
@@ -4256,7 +4257,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"System Memory Manager v8.1 - Pure C++23 Native Ring-0 Engine",
+        L"System Memory Manager v8.2 - Pure C++23 Native Ring-0 Engine",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         wx, wy, g.cfg.win_w, g.cfg.win_h,
         nullptr, nullptr, hInstance, nullptr

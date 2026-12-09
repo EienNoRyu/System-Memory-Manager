@@ -1,3 +1,6 @@
+## v8.2 — Chronological Top-to-Bottom Memory Region Execution Ordering
+- **Sequential Waterfall Ordering (1 -> 10)**: Reordered the 10 Parent Memory Region rows, live fill meters, EMA timers, and `WM_REGION_PROGRESS` notifications to match the exact execution pipeline order (`1. Compression store` -> `2. System file cache` -> `3. Registry cache` -> `4. Working set` -> `5. Modified file cache` -> `6. Standby list (0-7)` -> `7. Standby P0` -> `8. Virtual RAM` -> `9. Modified page list` -> `10. Combine memory lists`), so progress bars cascade smoothly top-to-bottom from start to finish.
+
 ## v8.1 — Strict Clean Button Locking Until Full Drain + Per-Region Live Fill & Backward Countdown Bars
 - **Fixed Premature `Quick Clean` / `Clean Memory` Button Re-Enable Defect**: Buttons stay disabled (`Cleaning RAM...` -> `Draining RAM...`) until `WM_BG_DRAIN_DONE` confirms completion.
 - **Per-Region Live Fill Bars + Backward-Counting ETA Timers**: Added live fill bars (`bytes (%)`) to all 10 memory regions; during cleaning they switch to 10 FPS backward-counting countdowns (`Xs left` -> `0.0s Cleaned`).
