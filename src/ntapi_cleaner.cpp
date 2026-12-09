@@ -302,7 +302,7 @@ int ParallelTrimProcesses(std::vector<PidEntry>& entries, int& failed_out) {
                 delete h;
             }
             try {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
                 ScopedThreadAuthority auth;
                 const DWORD access = c->traceMetrics
                     ? (PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION)
@@ -1612,10 +1612,19 @@ CleanReport CleanMemory(uint32_t mask, const std::wstring& source,
             if (!matched_excl_info.empty()) matched_excl_info += L", ";
             matched_excl_info += ep.second + L" (PID " + std::to_wstring(ep.first) + L")";
             uint64_t ws0 = 0;
-            HANDLE hEx = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, ep.first);
+            HANDLE hEx = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | PROCESS_SET_QUOTA, FALSE, ep.first);
+            if (!hEx) hEx = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, ep.first);
             if (hEx) {
                 PROCESS_MEMORY_COUNTERS pmc{};
-                if (GetProcessMemoryInfo(hEx, &pmc, sizeof(pmc))) ws0 = pmc.WorkingSetSize;
+                if (GetProcessMemoryInfo(hEx, &pmc, sizeof(pmc))) {
+                    ws0 = pmc.WorkingSetSize;
+                    // Guard against passive OS aging during SystemFileCache/Standby sweep
+                    if (ws0 > 0 && before.phys_total > 0 && ws0 < (before.phys_total * 45ULL) / 100ULL) {
+                        SIZE_T minWs = static_cast<SIZE_T>(ws0);
+                        SIZE_T maxWs = static_cast<SIZE_T>(std::min<uint64_t>(before.phys_total / 2ULL, ws0 + 128ULL * 1024ULL * 1024ULL));
+                        SetProcessWorkingSetSizeEx(hEx, minWs, maxWs, QUOTA_LIMITS_HARDWS_MIN_ENABLE);
+                    }
+                }
                 CloseHandle(hEx);
             }
             excluded_before_ws.push_back({ ep, ws0 });
