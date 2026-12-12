@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/assets/hero-banner.svg" alt="System Memory Manager" width="100%" />
+  <img src="docs/assets/hero-banner.webp" alt="System Memory Manager" width="100%" />
   <br /><br />
   <a href="https://github.com/ShinraBanshouNoRyuushin/System-Memory-Manager/releases/latest"><img src="https://img.shields.io/github/v/release/ShinraBanshouNoRyuushin/System-Memory-Manager?style=flat-square&color=3B82F6" alt="Release" /></a>
   <img src="https://img.shields.io/badge/C%2B%2B-23-00599C?style=flat-square" alt="C++23" />
